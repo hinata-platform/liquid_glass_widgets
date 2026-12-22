@@ -1070,7 +1070,7 @@ class _ExamplesTab extends StatelessWidget {
                   _LargeDemoCard(
                     title: 'Meniscus & Blur Lab',
                     subtitle:
-                        'Optical rim darkening tuner (edgeAbsorption) & 24-tap blur test',
+                        'Optical rim darkening tuner (edgeAbsorption) & ProgressiveBlur test',
                     icon: CupertinoIcons.circle_righthalf_fill,
                     gradient: const [
                       Color(0xFF00C6FF),

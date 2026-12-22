@@ -2,11 +2,12 @@
 
 ## Performance
 
-- **Exact `ProgressiveBlur` at full resolution:** `ProgressiveBlur` (and `GlassScrollEdgeStyle.blur`) is now the exact gaussian at full resolution, for the GPU time of the former half-resolution blur. Text, separators, and borders no longer shimmer or show through as a faint grid while they scroll under a bar.
+- **Exact `ProgressiveBlur` at full resolution:** `ProgressiveBlur` (and `GlassScrollEdgeStyle.blur`) is now the exact gaussian at full resolution. That takes about half of the GPU time that full resolution took before, and a little more than the half-resolution blur of 1.32. Text, separators, and borders no longer shimmer or show through as a faint grid while they scroll under a bar.
 
 ## Bug Fixes
 
-- **`ProgressiveBlur` in motion:** The blur follows route transitions and other moving ancestors in the same frame instead of one frame later, and it scales along with a page that is pushed back or zoomed. It is also in the right place in images of a part of a page (`RenderRepaintBoundary.toImage`).
+- **`ProgressiveBlur` in motion:** The blur follows route transitions and other moving ancestors in the same frame instead of one frame later, and it scales, mirrors, and turns along with them.
+- **`ProgressiveBlur` at the edges:** The blur reads up to the last pixel of a clip instead of leaving out a thin line next to it, and a strip that is shorter than its blur reaches no longer smears the colour of its edge. It is also in the right place in images of a part of a page (`RenderRepaintBoundary.toImage`).
 
 # 1.32.1
 

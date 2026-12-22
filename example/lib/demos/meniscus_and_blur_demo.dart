@@ -10,7 +10,7 @@
 ///   • GlassSegmentedControl (animated pill)
 ///   • GlassSlider (thumb indicator)
 ///   • GlassSwitch (thumb indicator)
-///   • ProgressiveBlur (24-tap IIR optimisation)
+///   • ProgressiveBlur
 ///
 /// All sliders drive live shader uniforms — no hot-reload required.
 ///
@@ -274,7 +274,7 @@ class _MeniscusAndBlurDemoPageState extends State<MeniscusAndBlurDemoPage> {
                       onChanged: (v) => setState(() => _thickness = v),
                     ),
                     _slider(
-                      label: 'Blur Sigma (24-tap)',
+                      label: 'Blur Sigma',
                       value: _blur,
                       min: 0.0,
                       max: 30.0,

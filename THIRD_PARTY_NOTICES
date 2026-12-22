@@ -81,8 +81,8 @@ Source:  https://github.com/flutter/packages (packages/cupertino_ui)
 
 Rebar Ahmad and Sebastian Degenaar contributed shaders/progressive_blur.frag
 to flutter/packages (https://github.com/flutter/packages/pull/13872) under the
-Flutter Authors' BSD-style license below. This package carries the same file
-under the same license.
+Flutter Authors' BSD-style license below. This package carries a version of that
+file that was developed further, under the same license.
 
 Copyright 2013 The Flutter Authors
 

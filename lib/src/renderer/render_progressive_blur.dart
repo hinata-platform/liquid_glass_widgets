@@ -1,0 +1,710 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart';
+
+import '../../types/progressive_blur_direction.dart';
+import '../engine/internal/transform_tracking_repaint_boundary_mixin.dart'
+    show GeometryTransformTrackingLayer;
+import '../engine/rendering/liquid_glass_render_object.dart'
+    show findEnclosingBackdropPassRect, findEnclosingImageFilterTransform;
+import '../engine/shader_image_filter.dart';
+import 'progressive_blur_geometry.dart';
+
+// Everything in this file needs a compiled shader, which only `flutter test
+// --enable-impeller` provides. The numbers are in progressive_blur_geometry.dart, so that
+// they can be tested everywhere.
+//
+// coverage:ignore-start
+
+/// The part of a ProgressiveBlur that needs its shader: a strip that blurs what is
+/// behind it.
+class RawProgressiveBlur extends LeafRenderObjectWidget {
+  /// Creates a strip that is as large as it may be.
+  const RawProgressiveBlur({
+    super.key,
+    required this.shaders,
+    required this.maxSigma,
+    required this.falloff,
+    required this.direction,
+    required this.devicePixelRatio,
+    this.backdropKey,
+  });
+
+  /// How many [shaders] a strip needs: one for each of the four passes, and one that only
+  /// copies.
+  static const int shaderCount = 5;
+
+  /// Instances of `shaders/progressive_blur.frag` that belong to this strip alone.
+  final List<ui.FragmentShader> shaders;
+
+  /// The sigma at the strong edge, in logical pixels.
+  final double maxSigma;
+
+  /// The gamma of the gradient.
+  final double falloff;
+
+  /// The edge that the blur is strongest at.
+  final ProgressiveBlurDirection direction;
+
+  /// How many pixels an image of the strip has for a logical one, as long as nobody
+  /// knows better.
+  final double devicePixelRatio;
+
+  /// Lets several strips share one copy of the backdrop.
+  final BackdropKey? backdropKey;
+
+  @override
+  RenderProgressiveBlur createRenderObject(BuildContext context) =>
+      RenderProgressiveBlur(
+        shaders: shaders,
+        maxSigma: maxSigma,
+        falloff: falloff,
+        direction: direction,
+        devicePixelRatio: devicePixelRatio,
+        backdropKey: backdropKey,
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderProgressiveBlur renderObject,
+  ) =>
+      renderObject.update(
+        shaders: shaders,
+        maxSigma: maxSigma,
+        falloff: falloff,
+        direction: direction,
+        devicePixelRatio: devicePixelRatio,
+        backdropKey: backdropKey,
+      );
+}
+
+/// Runs the passes of the shader as a backdrop filter.
+///
+/// It is a render object rather than a [BackdropFilter] under a [LayoutBuilder], because
+/// where the strip is on the screen is only known while the frame is composited, see
+/// [_ProgressiveBlurLayer]. That way, the strip can also sit under a parent that asks for
+/// intrinsic dimensions, which a [LayoutBuilder] refuses to answer.
+class RenderProgressiveBlur extends RenderBox {
+  /// Creates a strip, see [RawProgressiveBlur].
+  RenderProgressiveBlur({
+    required List<ui.FragmentShader> shaders,
+    required double maxSigma,
+    required double falloff,
+    required ProgressiveBlurDirection direction,
+    required double devicePixelRatio,
+    BackdropKey? backdropKey,
+  })  : _shaders = shaders,
+        _maxSigma = maxSigma,
+        _falloff = falloff,
+        _direction = direction,
+        _devicePixelRatio = devicePixelRatio,
+        _backdropKey = backdropKey;
+
+  /// Whether a strip may get a small layer of its own, see [progressiveBlurWorkArea].
+  /// Tests and benchmarks turn it off to compare.
+  static bool debugOwnLayer = true;
+
+  List<ui.FragmentShader> _shaders;
+  double _maxSigma;
+  double _falloff;
+  ProgressiveBlurDirection _direction;
+  double _devicePixelRatio;
+  BackdropKey? _backdropKey;
+
+  /// Sets everything at once, because all of it comes from the same widget.
+  void update({
+    required List<ui.FragmentShader> shaders,
+    required double maxSigma,
+    required double falloff,
+    required ProgressiveBlurDirection direction,
+    required double devicePixelRatio,
+    BackdropKey? backdropKey,
+  }) {
+    if (identical(_shaders, shaders) &&
+        _maxSigma == maxSigma &&
+        _falloff == falloff &&
+        _direction == direction &&
+        _devicePixelRatio == devicePixelRatio &&
+        identical(_backdropKey, backdropKey)) {
+      return;
+    }
+    _shaders = shaders;
+    _maxSigma = maxSigma;
+    _falloff = falloff;
+    _direction = direction;
+    _devicePixelRatio = devicePixelRatio;
+    _backdropKey = backdropKey;
+    // The filters are made when the frame is composited. So nothing has to be painted
+    // again, unless the strip has no layer yet.
+    if (layer case final _ProgressiveBlurLayer layer) {
+      layer._madeFor = null;
+    } else {
+      markNeedsPaint();
+    }
+  }
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  double? computeDryBaseline(
+    BoxConstraints constraints,
+    TextBaseline baseline,
+  ) =>
+      null;
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (size.isEmpty) {
+      layer = null;
+      return;
+    }
+    final strip =
+        layer as _ProgressiveBlurLayer? ?? _ProgressiveBlurLayer(this);
+    context.addLayer(strip.._moveTo(offset));
+    layer = strip;
+  }
+}
+
+/// A layer that passes read, and where the strip is in it. All of it is in the pixels of
+/// that layer.
+typedef _Input = ({
+  Size size,
+  Rect strip,
+
+  /// What the taps may read.
+  Rect box,
+  RoundedClip corners,
+});
+
+/// All that the filters and clips of a strip depend on, apart from what its widget says.
+typedef _Placement = ({
+  /// Whether the strip goes to the screen, and not into an image.
+  bool isFrame,
+
+  /// Whether the passes run in a small layer of the strip's own.
+  bool isOwn,
+
+  /// Set if the first pass reads the page, and writes into the strip's own layer.
+  _Input? page,
+
+  /// What the passes read, or all but the first one if there is a [page].
+  _Input work,
+  double sigma,
+  double split,
+
+  /// The direction on the screen.
+  ProgressiveBlurDirection direction,
+
+  /// The clips around the strip's own layer, around the strip, and around the blur in the
+  /// strip's own layer. They are in the logical pixels of the strip.
+  Rect layerClip,
+  Rect stripClip,
+  Rect blurClip,
+});
+
+/// What the layers around a strip say about where it is drawn. The places are in device
+/// pixels, or in the pixels of the image that is made of a part of the page.
+typedef _Surroundings = ({
+  /// From the coordinates that the strip was painted in to these pixels.
+  Matrix4 toPx,
+
+  /// The whole view.
+  Rect? view,
+
+  /// What the clips leave of it, the way the engine rounds them.
+  Rect visible,
+
+  /// The same without rounding. What is in a clip often ends where the clip does. Between
+  /// two pixels, what is around it shows through there.
+  Rect inside,
+
+  /// The clips with rounded corners.
+  List<RoundedClip> corners,
+
+  /// What the clips around the next [ImageFilterLayer] leave of the view, if there is one.
+  Rect? outside,
+
+  /// Whether the strip goes to the screen. Everything else is an image that is made of a
+  /// part of the page, such as the one that a [SnapshotWidget] shows.
+  bool isFrame,
+
+  /// Whether the strip is drawn straight into the page, and not into the layer of a group.
+  bool isOnPage,
+});
+
+/// Holds the layers of a strip, and puts them together when a frame is composited.
+///
+/// That is the first time at which everything is known that they depend on. An ancestor
+/// can move the strip without building it again: a sheet that is dragged, a scroll, an
+/// animated inset. Under a repaint boundary, the strip isn't even painted again. A route
+/// transition for example only moves the layer of the boundary.
+///
+/// If the strip gets a layer of its own, these are the layers in it:
+///
+/// ```
+/// ClipPathLayer              shows the strip, in bounds as large as its own layer
+///   BackdropFilterLayer      fills that layer: the first pass, or only a copy
+///     ClipRectLayer
+///       BackdropFilterLayer  the other passes
+/// ```
+class _ProgressiveBlurLayer extends ContainerLayer {
+  _ProgressiveBlurLayer(this._strip);
+
+  final RenderProgressiveBlur _strip;
+
+  /// Where the strip was painted in the layer around this one.
+  Offset _offset = Offset.zero;
+
+  /// What the children were made for, or null if they have to be made again.
+  _Placement? _madeFor;
+
+  void _moveTo(Offset offset) {
+    if (offset == _offset) return;
+    _offset = offset;
+    _madeFor = null;
+  }
+
+  @override
+  bool get alwaysNeedsAddToScene => true;
+
+  @override
+  void addToScene(ui.SceneBuilder builder) {
+    if (_strip.attached && _strip.hasSize) _update();
+    addChildrenToScene(builder);
+  }
+
+  /// Makes the children again, unless they are still right.
+  void _update() {
+    final placement = _place();
+    if (placement != null && placement == _madeFor) return;
+    _madeFor = null;
+    removeAllChildren();
+    if (placement == null) return;
+    _appendBlur(placement);
+    if (placement.isOwn && !placement.isFrame) {
+      // When a page ends with a backdrop filter inside another one, Impeller draws its
+      // image without clearing the depth buffer, and on Vulkan and OpenGL ES parts of it
+      // go missing. So it has to end with one that is not inside another one.
+      append(_filtered(_copyFilter(), placement.stripClip));
+    }
+    _madeFor = placement;
+  }
+
+  /// Looks at the layers around this one, because that is what the engine draws. The
+  /// render objects don't tell all of it. Some of them clip their children without saying
+  /// so, and the painter of a [SnapshotWidget] can move and scale them.
+  _Surroundings _lookAround() {
+    final layers = <ContainerLayer>[];
+    var isFrame = attached &&
+        SchedulerBinding.instance.schedulerPhase ==
+            SchedulerPhase.persistentCallbacks;
+    var isOnPage = true;
+    for (var layer = parent; layer != null; layer = layer.parent) {
+      isFrame = isFrame && _drawsInPlace(layer);
+      isOnPage = isOnPage && !_isGroup(layer);
+      layers.add(layer);
+    }
+
+    // The outermost layer of a view scales to device pixels. The one of an image doesn't.
+    final ratio = _strip._devicePixelRatio;
+    final toPx = layers.lastOrNull is TransformLayer
+        ? Matrix4.identity()
+        : Matrix4.diagonal3Values(ratio, ratio, 1);
+    Rect? view;
+    Rect? outside;
+    var visible = Rect.largest;
+    var inside = Rect.largest;
+    final corners = <RoundedClip>[];
+    for (var i = layers.length - 1; i >= 0; i--) {
+      final layer = layers[i];
+      layer.applyTransform(i > 0 ? layers[i - 1] : this, toPx);
+      if (i == layers.length - 1) {
+        if (_strip.owner?.rootNode case RenderView(:final size)) {
+          // An image of a page ends where the page does, like a frame.
+          view = _snapped(MatrixUtils.transformRect(toPx, Offset.zero & size));
+          visible = inside = view;
+        }
+      }
+      if (layer is ImageFilterLayer) outside = visible;
+      // The corners of a clip around a group don't cut into what is in the group.
+      if (_isGroup(layer)) corners.clear();
+      if (layer.describeClipBounds() case final bounds? when bounds.isFinite) {
+        final clip = MatrixUtils.transformRect(toPx, bounds);
+        inside = inside.intersect(clip);
+        visible = visible.intersect(
+          layer is ClipRectLayer && layer.clipBehavior == Clip.hardEdge
+              ? wholePixels(clip)
+              : clip,
+        );
+        final rounded = switch (layer) {
+          ClipRRectLayer(:final clipRRect?) => RoundedClip.of(
+              clipRRect,
+              _snapped(clip),
+              isSuperellipse: false,
+            ),
+          ClipRSuperellipseLayer(clipRSuperellipse: final shape?) =>
+            RoundedClip.of(
+              RRect.fromRectAndCorners(
+                shape.outerRect,
+                topLeft: shape.tlRadius,
+                topRight: shape.trRadius,
+                bottomRight: shape.brRadius,
+                bottomLeft: shape.blRadius,
+              ),
+              _snapped(clip),
+              isSuperellipse: true,
+            ),
+          _ => RoundedClip.none,
+        };
+        if (rounded.isRounded) corners.add(rounded);
+      }
+    }
+    return (
+      toPx: toPx,
+      view: view,
+      visible: _snapped(visible),
+      inside: _snapped(inside),
+      corners: corners,
+      outside: outside,
+      isFrame: isFrame,
+      isOnPage: isFrame && isOnPage,
+    );
+  }
+
+  /// Whether [layer] is known to draw its children where they are. Someone else's layer
+  /// could also make an image of them while the frame is composited, as AnimatedSampler of
+  /// package:flutter_shaders does it.
+  static bool _drawsInPlace(ContainerLayer layer) => switch (layer) {
+        ClipRectLayer() ||
+        ClipRRectLayer() ||
+        ClipRSuperellipseLayer() ||
+        ClipPathLayer() ||
+        OpacityLayer() ||
+        ColorFilterLayer() ||
+        ImageFilterLayer() ||
+        ShaderMaskLayer() ||
+        BackdropFilterLayer() ||
+        TransformLayer() ||
+        LeaderLayer() ||
+        FollowerLayer() ||
+        AnnotatedRegionLayer() ||
+        GeometryTransformTrackingLayer() =>
+          true,
+        _ => const {ContainerLayer, OffsetLayer}.contains(layer.runtimeType),
+      };
+
+  /// Whether the children of [layer] can end up in a texture of their own.
+  static bool _isGroup(ContainerLayer layer) => switch (layer) {
+        OpacityLayer(:final alpha) => alpha != 255,
+        ClipRectLayer(:final clipBehavior) ||
+        ClipRRectLayer(:final clipBehavior) ||
+        ClipRSuperellipseLayer(:final clipBehavior) ||
+        ClipPathLayer(:final clipBehavior) =>
+          clipBehavior == Clip.antiAliasWithSaveLayer,
+        ColorFilterLayer() ||
+        ImageFilterLayer() ||
+        ShaderMaskLayer() ||
+        BackdropFilterLayer() =>
+          true,
+        _ => false,
+      };
+
+  /// Works out where the strip is now. Returns null if there is nothing to blur.
+  _Placement? _place() {
+    final around = _lookAround();
+    final transform = around.toPx
+      ..translateByDouble(_offset.dx, _offset.dy, 0, 1);
+    final m = transform.storage;
+    final sigma =
+        _strip._maxSigma * math.sqrt((m[0] * m[5] - m[1] * m[4]).abs());
+    if (sigma.isNaN || sigma <= progressiveBlurMinSigma) return null;
+    final direction = _onScreen(_strip._direction, m);
+
+    final strip = _snapped(
+      MatrixUtils.transformRect(transform, Offset.zero & _strip.size),
+    );
+    var visible = around.visible;
+    var inside = around.inside;
+    Rect? group;
+    if (!around.isOnPage) {
+      // A [Transform] with a filter quality has the engine scale the finished image of what
+      // is in it. In there, that transform doesn't count, and its layer doesn't tell it.
+      final scaled = around.outside == null
+          ? null
+          : findEnclosingImageFilterTransform(_strip);
+      // The render objects around the strip know how large a group is. But they only know
+      // where everything is laid out. This is from there to pixels.
+      final toPx = Matrix4.zero();
+      if (toPx.copyInverse(_strip.getTransformTo(scaled?.child)) == 0) {
+        return null;
+      }
+      toPx.setFrom(transform.multiplied(toPx));
+
+      if ((scaled, around.outside) case (final scaled?, final outside?)) {
+        // The engine only makes as much of the image as is visible in the end. But it also
+        // cuts the layer of a backdrop filter where the clips around the image would be if
+        // it was not scaled.
+        final toPage = toPx.clone();
+        scaled.applyPaintTransform(scaled.child!, toPage);
+        if (toPage.determinant() == 0) return null;
+        final local = MatrixUtils.inverseTransformRect(toPage, outside);
+        visible = visible.intersect(
+          _snapped(MatrixUtils.transformRect(toPx, local)),
+        );
+      }
+      if (findEnclosingBackdropPassRect(_strip) case final rect?) {
+        // There may be nothing more around it.
+        final all = _snapped(MatrixUtils.transformRect(toPx, rect));
+        group = touchedPixels(all);
+        visible = visible.intersect(all);
+        inside = inside.intersect(all);
+      }
+    }
+
+    // A layer of its own is an upright rectangle on whole pixels, which the strip has to
+    // line up with. So its ancestors may move and scale it, and nothing else.
+    final isUpright = m[0] > 0 &&
+        m[5] > 0 &&
+        [m[1], m[2], m[3], m[4], m[6], m[7], m[14], m[15] - 1]
+            .every((v) => v.abs() < 1e-6);
+    final allowOwn = isUpright && RenderProgressiveBlur.debugOwnLayer;
+    // Nobody knows how large the layer of a group is. The engine makes it as large as what
+    // is drawn into it, with shadows for example. And an image can begin and end anywhere
+    // on the page. So these are only guesses, for a strip that can't have its own layer.
+    final page = around.isOnPage
+        ? around.view
+        : allowOwn
+            ? null
+            : group ?? (around.isFrame ? around.view : null);
+    final (:rect, :isOwn, :split) = progressiveBlurWorkArea(
+      strip: strip,
+      visible: visible,
+      page: page,
+      sigma: sigma,
+      falloff: _strip._falloff,
+      direction: direction,
+      allowOwn: allowOwn,
+    );
+
+    // The taps may read nothing past a clip, and nothing past the edges of the strip,
+    // apart from the sharp one.
+    final whole = wholePixels(strip);
+    var box = coveredPixels(inside).intersect(
+      progressiveBlurSlice(whole, 0, double.infinity, direction),
+    );
+    if (!rect.isEmpty) box = box.intersect(rect);
+    final corners = mergeRoundedClips(inside, around.corners, direction);
+    _Input inputIn(Rect layer) => (
+          size: layer.size,
+          strip: strip.shift(-layer.topLeft),
+          box: box.shift(-layer.topLeft),
+          corners: corners.relativeTo(layer.topLeft),
+        );
+
+    // A clip that is a tiny bit smaller than whole pixels ends up on them, whichever way
+    // the engine rounds.
+    const margin = 1 / 16;
+    Rect toLocal(Rect px) => Rect.fromLTRB(
+          (px.left - strip.left + margin) / m[0],
+          (px.top - strip.top + margin) / m[5],
+          (px.right - strip.left - margin) / m[0],
+          (px.bottom - strip.top - margin) / m[5],
+        );
+    final shown = whole.intersect(rect);
+    final readsPage = isOwn && around.isOnPage && page != null;
+    return (
+      isFrame: around.isFrame,
+      isOwn: isOwn,
+      page: readsPage ? inputIn(page) : null,
+      work: inputIn(rect),
+      sigma: sigma,
+      split: split,
+      direction: direction,
+      layerClip: isOwn ? toLocal(rect) : Rect.zero,
+      stripClip: isOwn ? toLocal(shown) : Offset.zero & _strip.size,
+      blurClip: isOwn && !shown.isEmpty
+          ? toLocal(
+              readsPage ? progressiveBlurOnGrid(shown, rect, direction) : shown,
+            )
+          : Rect.zero,
+    );
+  }
+
+  /// [direction] after the transform [m], which can mirror the strip or turn it. The blur
+  /// is always along one of the axes of the screen.
+  static ProgressiveBlurDirection _onScreen(
+    ProgressiveBlurDirection direction,
+    List<double> m,
+  ) {
+    final (x, y) = switch (direction) {
+      ProgressiveBlurDirection.topToBottom => (m[4], m[5]),
+      ProgressiveBlurDirection.bottomToTop => (-m[4], -m[5]),
+      ProgressiveBlurDirection.leftToRight => (m[0], m[1]),
+      ProgressiveBlurDirection.rightToLeft => (-m[0], -m[1]),
+    };
+    if (x.abs() > y.abs()) {
+      return x > 0
+          ? ProgressiveBlurDirection.leftToRight
+          : ProgressiveBlurDirection.rightToLeft;
+    }
+    return y > 0
+        ? ProgressiveBlurDirection.topToBottom
+        : ProgressiveBlurDirection.bottomToTop;
+  }
+
+  /// [rect] in steps of 1/256 of a pixel, so that a strip that has moved by whole pixels
+  /// is placed in exactly the same way as before.
+  static Rect _snapped(Rect rect) {
+    double snap(double v) => (v * 256).roundToDouble() / 256;
+    return Rect.fromLTRB(
+      snap(rect.left),
+      snap(rect.top),
+      snap(rect.right),
+      snap(rect.bottom),
+    );
+  }
+
+  void _appendBlur(_Placement placement) {
+    final passes = progressiveBlurPasses(
+      sigma: placement.sigma,
+      split: placement.split,
+    );
+    if (!placement.isOwn) {
+      append(
+        _filtered(
+          _blurFilter(passes, placement.work, placement),
+          placement.stripClip,
+          key: _strip._backdropKey,
+        ),
+      );
+      return;
+    }
+    // The first pass can fill the strip's own layer, if it is known where the strip is on
+    // the page. Otherwise, the layer starts out as a copy of what is under it.
+    final page = placement.page;
+    append(
+      ClipPathLayer(clipPath: _ownClip(placement), clipBehavior: Clip.hardEdge)
+        ..append(
+          BackdropFilterLayer(
+            filter: page == null
+                ? _copyFilter()
+                : _blurFilter(passes.sublist(0, 1), page, placement),
+            blendMode: BlendMode.src,
+          )
+            ..backdropKey = _strip._backdropKey
+            ..append(
+              _filtered(
+                _blurFilter(
+                  page == null ? passes : passes.sublist(1),
+                  placement.work,
+                  placement,
+                ),
+                placement.blurClip,
+              ),
+            ),
+        ),
+    );
+  }
+
+  /// Replaces what is in [clip] with what [filter] makes of it.
+  ///
+  /// Without a clip, a backdrop filter reaches up to the next one around it. Under a
+  /// Cupertino pop, that is the whole route, which is moved but not clipped (#278).
+  ///
+  /// It replaces what is there, because in a layer that starts out transparent, such as
+  /// the one of a modal sheet, the blur of text is translucent. Drawn over the text, it
+  /// would leave it readable.
+  ContainerLayer _filtered(
+    ui.ImageFilter filter,
+    Rect clip, {
+    BackdropKey? key,
+  }) =>
+      ClipRectLayer(clipRect: clip.shift(_offset), clipBehavior: Clip.hardEdge)
+        ..append(
+          BackdropFilterLayer(filter: filter, blendMode: BlendMode.src)
+            ..backdropKey = key,
+        );
+
+  /// Some passes of the blur as one filter that reads [input].
+  ui.ImageFilter _blurFilter(
+    List<int> passes,
+    _Input input,
+    _Placement placement,
+  ) {
+    final isLinear = probeShaderFilterQuality(_strip._shaders.first);
+    ui.ImageFilter? filter;
+    for (final pass in passes) {
+      final uniforms = progressiveBlurUniforms(
+        pass: pass,
+        strip: input.strip,
+        layerSize: input.size,
+        sigma: placement.sigma,
+        falloff: _strip._falloff,
+        direction: placement.direction,
+        split: placement.split,
+        isLinear: isLinear,
+        isFirst: filter == null,
+        box: input.box,
+        corners: input.corners,
+      );
+      final shader = _strip._shaders[pass];
+      for (var i = 0; i < uniforms.length; i++) {
+        shader.setFloat(2 + i, uniforms[i]);
+      }
+      // The taps sit between pixels, so they need linear filtering.
+      final outer = createShaderImageFilter(
+        shader,
+        filterQuality: ui.FilterQuality.low,
+      );
+      filter = filter == null
+          ? outer
+          : ui.ImageFilter.compose(outer: outer, inner: filter);
+    }
+    return filter!;
+  }
+
+  /// A filter that changes nothing: without anything to blur, the shader copies what it
+  /// reads.
+  ///
+  /// Impeller draws equal filters with the same [BackdropKey] straight into the page,
+  /// without the layer that the passes need. So every strip has a filter that differs from
+  /// the others in a uniform that doesn't matter here.
+  ui.ImageFilter _copyFilter() {
+    final shader = _strip._shaders[RawProgressiveBlur.shaderCount - 1];
+    for (var i = 0; i < progressiveBlurUniformCount; i++) {
+      shader.setFloat(2 + i, i == 0 ? _mark : 0);
+    }
+    return createShaderImageFilter(shader);
+  }
+
+  final double _mark = (++_marks % 65536).toDouble();
+  static int _marks = 0;
+
+  /// The clip for the strip's own layer.
+  ///
+  /// Only the strip is shown, but the layer has to be larger. The engine makes a layer as
+  /// large as the bounds of its clip, so a speck in two of its corners does it. The specks
+  /// are too small to hit one of the points at which pixels are sampled.
+  Path _ownClip(_Placement placement) {
+    final layer = placement.layerClip.shift(_offset);
+    final speck = placement.layerClip.size * 1e-6;
+    return Path()
+      ..addRect(placement.stripClip.shift(_offset))
+      ..addRect(layer.topLeft & speck)
+      ..addRect(
+        (layer.bottomRight - Offset(speck.width, speck.height)) & speck,
+      );
+  }
+}
+// coverage:ignore-end

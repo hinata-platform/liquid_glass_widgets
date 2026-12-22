@@ -2,11 +2,17 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:liquid_glass_widgets/src/engine/shader_image_filter.dart';
+import 'package:liquid_glass_widgets/src/renderer/progressive_blur_geometry.dart';
+import 'package:liquid_glass_widgets/src/renderer/render_progressive_blur.dart';
+
+import 'progressive_blur_harness.dart';
+
+/// The width and height of the page, in device pixels.
+const int _length = 600;
 
 /// What is under the blur.
 enum _Content {
@@ -18,6 +24,9 @@ enum _Content {
 
   /// Rows of dashes, like text on a page, which has detail in both directions.
   dashes,
+
+  /// A single bar at each end of the gradient. It shows if a blur is too weak.
+  bars,
 }
 
 class _ContentPainter extends CustomPainter {
@@ -60,6 +69,9 @@ class _ContentPainter extends CustomPainter {
             from = to + 12 + random.nextInt(40);
           }
         }
+      case _Content.bars:
+        draw(90, 60);
+        draw(_length - 150, 60);
     }
   }
 
@@ -67,22 +79,15 @@ class _ContentPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-/// The width and height of the page, in device pixels.
-const int _length = 600;
-
-const double _maxSigma = 18;
-
-bool _isVertical(ProgressiveBlurDirection direction) =>
-    direction == ProgressiveBlurDirection.topToBottom ||
-    direction == ProgressiveBlurDirection.bottomToTop;
-
 /// A strip with the blur in it, in logical pixels.
 class _Strip {
   const _Strip(
     this.length, {
     this.start = 0,
     this.margin = 0,
+    this.sigma = 18,
     this.falloff = 1.2,
+    this.isClipped = false,
   });
 
   /// How long the gradient is.
@@ -94,7 +99,11 @@ class _Strip {
   /// How far the strip is away from the other two sides of the page.
   final double margin;
 
+  final double sigma;
   final double falloff;
+
+  /// Whether there is a clip around the strip that is exactly as large.
+  final bool isClipped;
 
   Rect rect(ProgressiveBlurDirection direction, double page) {
     final end = start + length;
@@ -115,123 +124,53 @@ class _Strip {
         '$length long',
         if (start > 0) '$start from the end',
         if (margin > 0) '$margin from the sides',
+        if (sigma != 18) 'sigma $sigma',
         if (falloff != 1.2) 'falloff $falloff',
+        if (isClipped) 'in a clip',
       ].join(', ');
 }
 
-/// The blur that [ProgressiveBlur] stands for, from every pixel of [page]: a
-/// round gaussian at every pixel, with the sigma of that pixel.
-///
-/// The sigma stays the same across the gradient. So the gaussian can be taken
-/// along the gradient first, and then across it. Nothing past the strong edge or
-/// the sides of the strip is read. These edges work like mirrors, and so does the
-/// end of the page past the sharp edge.
-class _Gaussian {
-  _Gaussian(this.page, this.direction, this.strip, double devicePixelRatio)
-      : maxSigma = _maxSigma * devicePixelRatio,
-        length = strip.length * devicePixelRatio,
-        start = (strip.start * devicePixelRatio).round(),
-        side = (strip.margin * devicePixelRatio).round();
-
-  final Uint8List page;
-  final ProgressiveBlurDirection direction;
-  final _Strip strip;
-  final double maxSigma;
-  final double length;
-  final int start;
-  final int side;
-
-  /// The pixels along the gradient, for every line that was asked for.
-  final Map<int, Float64List> _along = {};
-
-  /// The weights of the pixels around the one that is [depth] pixels away from
-  /// the strong edge. Past five sigma, there is nothing left of them.
-  Float64List _weights(int depth) {
-    final fade = math.max(0, 1 - (depth + 0.5) / length);
-    final sigma = maxSigma * math.pow(fade, strip.falloff);
-    return Float64List.fromList([
-      1,
-      for (var i = 1; i <= 5 * sigma; i++)
-        math.exp(-i * i / (2 * sigma * sigma)),
-    ]);
-  }
-
-  double _average(
-    double Function(int at) pixel,
-    int at,
-    Float64List weights,
-    int first,
-    int last,
-  ) {
-    var sum = 0.0;
-    var total = 0.0;
-    for (var i = 1 - weights.length; i < weights.length; i++) {
-      var mirrored = at + i;
-      mirrored = mirrored < first ? 2 * first - 1 - mirrored : mirrored;
-      mirrored = mirrored > last ? 2 * last + 1 - mirrored : mirrored;
-      sum += weights[i.abs()] * pixel(mirrored.clamp(first, last));
-      total += weights[i.abs()];
-    }
-    return sum / total;
-  }
-
-  /// The pixel that is [depth] pixels away from the strong edge, on [line].
-  double at(int depth, int line) => _average(
-        (line) => (_along[line] ??= Float64List.fromList([
-          for (var depth = 0; depth < length; depth++)
-            _average(
-              (at) => page[_index(at, line)].toDouble(),
-              start + depth,
-              _weights(depth),
-              start,
-              _length - 1,
-            ),
-        ]))[depth],
-        line,
-        _weights(depth),
-        side,
-        _length - 1 - side,
-      );
-
-  /// Where the pixel that is [depth] pixels away from the strong edge is in the
-  /// bytes of an image.
-  int index(int depth, int line) => _index(start + depth, line);
-
-  int _index(int at, int line) {
-    final along = direction == ProgressiveBlurDirection.topToBottom ||
-            direction == ProgressiveBlurDirection.leftToRight
-        ? at
-        : _length - 1 - at;
-    return (_isVertical(direction)
-            ? along * _length + line
-            : line * _length + along) *
-        4;
-  }
-}
-
-/// The blur has to come out as the gaussian it stands for, whatever fine detail
-/// is under it. If it skips pixels, lines disappear or show through, and they
-/// flicker while the content scrolls.
+/// The blur has to come out as the gaussian it stands for, whatever fine detail is under
+/// it. If it skips pixels, lines disappear or show through, and they flicker while the
+/// content scrolls.
 ///
 /// Needs Impeller (`flutter test --enable-impeller`).
 void main() {
   final skip = !ui.ImageFilter.isShaderFilterSupported;
 
   tearDown(() {
-    ProgressiveBlur.debugOwnLayer = true;
+    RenderProgressiveBlur.debugOwnLayer = true;
     debugOverrideShaderFilterQuality(null);
   });
 
-  Future<Uint8List> capture(
-    WidgetTester tester,
-    _Content content,
-    ProgressiveBlurDirection direction, {
-    _Strip? strip,
+  /// Checks that the blur is off by less than [average] of 255 levels on average (the root
+  /// of the mean square) and by less than 2.5 anywhere, in a frame or in an image.
+  ///
+  /// Each of the four passes rounds to whole levels. And SwiftShader, which renders these
+  /// tests, also rounds the positions where they read, which shows at hard edges.
+  Future<void> check(
+    WidgetTester tester, {
+    required ProgressiveBlurDirection direction,
+    double devicePixelRatio = 3,
+    _Content content = _Content.dashes,
+    _Strip strip = const _Strip(80, start: 24, margin: 30),
+    bool isImage = false,
+    double average = 0.5,
   }) async {
-    final devicePixelRatio = tester.view.devicePixelRatio;
-    final root = GlobalKey();
-    await tester.pumpWidget(
-      Directionality(
+    await setView(
+      tester,
+      const Size(_length * 1.0, _length * 1.0),
+      devicePixelRatio,
+    );
+    final rect = strip.rect(direction, _length / devicePixelRatio);
+    Future<Uint8List> capture({required bool isBlurred}) async {
+      final blur = ProgressiveBlur(
+        maxSigma: strip.sigma,
+        falloff: strip.falloff,
+        direction: direction,
+      );
+      final root = GlobalKey();
+      final page = Directionality(
         textDirection: TextDirection.ltr,
         child: RepaintBoundary(
           key: root,
@@ -244,99 +183,112 @@ void main() {
                     painter: _ContentPainter(
                       content,
                       devicePixelRatio,
-                      rows: _isVertical(direction),
+                      rows: direction == ProgressiveBlurDirection.topToBottom ||
+                          direction == ProgressiveBlurDirection.bottomToTop,
                     ),
                   ),
                 ),
-                if (strip != null)
+                if (isBlurred)
                   Positioned.fromRect(
-                    rect: strip.rect(direction, _length / devicePixelRatio),
-                    child: ProgressiveBlur(
-                      direction: direction,
-                      falloff: strip.falloff,
-                    ),
+                    rect: rect,
+                    child: strip.isClipped ? ClipRect(child: blur) : blur,
                   ),
               ],
             ),
           ),
         ),
-      ),
+      );
+      if (!isImage) return frameOf(tester, page);
+      await tester.pumpWidget(page);
+      return imageOf(tester, root);
+    }
+
+    final page = await capture(isBlurred: false);
+    final blurred = await capture(isBlurred: true);
+
+    final exact = Rect.fromLTRB(
+      rect.left * devicePixelRatio,
+      rect.top * devicePixelRatio,
+      rect.right * devicePixelRatio,
+      rect.bottom * devicePixelRatio,
     );
-    await tester.pumpAndSettle();
-    final boundary =
-        root.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-    final image = (await tester.runAsync(
-      () => boundary.toImage(pixelRatio: devicePixelRatio),
-    ))!;
-    addTearDown(image.dispose);
-    final bytes = (await tester.runAsync(image.toByteData))!;
-    return bytes.buffer.asUint8List();
-  }
-
-  /// Checks that the blur of [content] is off by less than [average] grey levels
-  /// on average (the root of the mean square) and by less than [most] anywhere.
-  Future<void> check(
-    WidgetTester tester, {
-    required _Content content,
-    required _Strip strip,
-    required ProgressiveBlurDirection direction,
-    required double devicePixelRatio,
-    required double average,
-    required double most,
-  }) async {
-    tester.view.devicePixelRatio = devicePixelRatio;
-    tester.view.physicalSize = const Size(_length * 1.0, _length * 1.0);
-    addTearDown(tester.view.reset);
-    await tester.runAsync(ProgressiveBlur.preload);
-
-    final page = await capture(tester, content, direction);
-    final blurred = await capture(tester, content, direction, strip: strip);
-    final gaussian = _Gaussian(page, direction, strip, devicePixelRatio);
+    final shown = wholePixels(exact);
+    const all = Rect.fromLTWH(0, 0, _length * 1.0, _length * 1.0);
+    final gaussian = Gaussian(
+      page,
+      width: _length,
+      strip: exact,
+      // Nothing past the strip is read, apart from what is past its sharp edge.
+      readable: strip.isClipped
+          ? coveredPixels(exact)
+          : progressiveBlurSlice(shown, 0, _length * 1.0, direction)
+              .intersect(all),
+      direction: direction,
+      sigma: strip.sigma * devicePixelRatio,
+      falloff: strip.falloff,
+    );
 
     var squares = 0.0;
     var largest = 0.0;
     var where = '';
     var count = 0;
-    final end = gaussian.length.floor();
-    // At one side of the strip and in the middle of it.
-    final side = gaussian.side;
-    for (final line in [side, side + 1, side + 7, 290, 301, 313]) {
-      for (var depth = 0; depth < end; depth++) {
-        final expected = gaussian.at(depth, line);
-        final actual = blurred[gaussian.index(depth, line)];
+    // At both sides of the strip and in the middle of it.
+    void checkLine(int line) {
+      final (first, end) = gaussian.isVertical
+          ? (shown.top, shown.bottom)
+          : (shown.left, shown.right);
+      for (var at = first.round(); at < end.round(); at++) {
+        final (x, y) = gaussian.isVertical ? (line, at) : (at, line);
+        final expected = gaussian.at(x, y);
+        final actual = blurred[(y * _length + x) * 4];
         final difference = (actual - expected).abs();
         squares += difference * difference;
         count++;
         if (difference > largest) {
           largest = difference;
-          where = '$depth px from the strong edge on line $line: '
-              '$actual instead of ${expected.toStringAsFixed(2)}';
+          where = '$actual instead of ${expected.toStringAsFixed(2)} at $x, $y';
         }
       }
     }
-    expect(math.sqrt(squares / count), lessThan(average));
-    expect(largest, lessThan(most), reason: where);
+
+    final (first, end) = gaussian.isVertical
+        ? (shown.left.round(), shown.right.round())
+        : (shown.top.round(), shown.bottom.round());
+    for (final line in [0, 1, 7, 40]) {
+      checkLine(first + line);
+      checkLine(end - 1 - line);
+    }
+    for (final line in [251, 290, 301, 313, 346]) {
+      checkLine(line);
+    }
+    expect(math.sqrt(squares / count), lessThan(average), reason: where);
+    expect(largest, lessThan(2.5), reason: where);
   }
 
-  // Each of the four passes rounds to whole levels. And at hard edges in the sharp
-  // end, it shows that SwiftShader, which renders these tests, also rounds the
-  // positions where they read.
   const cases = [
-    (_Content.hairlines, _Strip(100), 0.5, 1.5),
-    (_Content.bands, _Strip(100), 0.75, 4.0),
+    (_Content.hairlines, _Strip(100)),
+    (_Content.bands, _Strip(100)),
     // The shorter the strip, the faster the sigma changes.
-    (_Content.dashes, _Strip(56), 0.5, 2.0),
+    (_Content.dashes, _Strip(8)),
+    (_Content.dashes, _Strip(20)),
+    (_Content.dashes, _Strip(30)),
+    (_Content.dashes, _Strip(56)),
     // Not at an end of the page, and next to content that isn't blurred.
-    (_Content.dashes, _Strip(80, start: 24, margin: 30), 0.5, 2.0),
+    (_Content.dashes, _Strip(80, start: 24, margin: 30)),
+    // Nothing past the sharp edge can be read.
+    (_Content.dashes, _Strip(80, start: 24, margin: 30, isClipped: true)),
+    // The blur reaches much further than the clip is long.
+    (_Content.dashes, _Strip(20, start: 24, margin: 30, isClipped: true)),
     // Strong until close to the sharp edge, and the opposite, as in
     // GlassScrollEdgeEffect.
-    (_Content.dashes, _Strip(80, falloff: 0.5), 0.5, 2.0),
-    (_Content.dashes, _Strip(120, falloff: 2), 0.5, 4.0),
+    (_Content.dashes, _Strip(80, falloff: 0.5)),
+    (_Content.dashes, _Strip(120, falloff: 2)),
     // At 3x, there is no room for the lines that the first pass stores.
-    (_Content.dashes, _Strip(190), 0.5, 4.0),
+    (_Content.dashes, _Strip(190)),
+    (_Content.dashes, _Strip(190, sigma: 40)),
   ];
 
-  for (final (content, strip, average, most) in cases) {
+  for (final (content, strip) in cases) {
     for (final devicePixelRatio in <double>[1, 2, 2.75, 3]) {
       for (final direction in ProgressiveBlurDirection.values) {
         testWidgets(
@@ -349,51 +301,66 @@ void main() {
             strip: strip,
             direction: direction,
             devicePixelRatio: devicePixelRatio,
-            average: average,
-            most: most,
           ),
         );
       }
     }
   }
 
-  // A strip that covers most of the page doesn't get a layer of its own, nor does
-  // one that is turned.
+  // How many passes there are depends on the sigma, along the gradient and across it.
+  for (final sigma in <double>[1, 2, 5, 7, 7.5, 8, 12, 20, 28, 29, 40]) {
+    for (final direction in ProgressiveBlurDirection.values) {
+      testWidgets(
+        'blurs like a gaussian, ${direction.name} with a sigma of $sigma px',
+        skip: skip,
+        (tester) => check(
+          tester,
+          strip: _Strip(150, start: 60, margin: 50, sigma: sigma),
+          direction: direction,
+          devicePixelRatio: 1,
+        ),
+      );
+    }
+  }
+
   for (final direction in ProgressiveBlurDirection.values) {
+    testWidgets(
+      'blurs like a gaussian in an image, ${direction.name}',
+      skip: skip,
+      (tester) => check(tester, direction: direction, isImage: true),
+    );
+
+    // Without room for a second pass, one pass can't read that many pixels anymore.
+    testWidgets(
+      'comes close to a gaussian if it is extremely strong, ${direction.name}',
+      skip: skip,
+      (tester) => check(
+        tester,
+        content: _Content.bars,
+        strip: const _Strip(190, sigma: 100),
+        direction: direction,
+        average: 0.6,
+      ),
+    );
+
+    // A strip that covers most of the page doesn't get a layer of its own, nor does one
+    // that is turned.
     testWidgets(
       'blurs like a gaussian without a layer of its own, ${direction.name}',
       skip: skip,
       (tester) {
-        ProgressiveBlur.debugOwnLayer = false;
-        return check(
-          tester,
-          content: _Content.dashes,
-          strip: const _Strip(80, start: 24, margin: 30),
-          direction: direction,
-          devicePixelRatio: 3,
-          average: 0.5,
-          most: 2,
-        );
+        RenderProgressiveBlur.debugOwnLayer = false;
+        return check(tester, direction: direction);
       },
     );
-  }
 
-  // Flutter versions before 3.50 only have shader filters that read whole pixels.
-  for (final direction in ProgressiveBlurDirection.values) {
+    // Flutter versions before 3.50 only have shader filters that read whole pixels.
     testWidgets(
       'blurs like a gaussian without linear filtering, ${direction.name}',
       skip: skip,
       (tester) {
         debugOverrideShaderFilterQuality(false);
-        return check(
-          tester,
-          content: _Content.dashes,
-          strip: const _Strip(80, start: 24, margin: 30),
-          direction: direction,
-          devicePixelRatio: 3,
-          average: 0.5,
-          most: 2,
-        );
+        return check(tester, direction: direction);
       },
     );
   }

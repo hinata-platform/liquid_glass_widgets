@@ -4,7 +4,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:liquid_glass_widgets/widgets/effects/progressive_blur.dart';
+import 'package:liquid_glass_widgets/src/renderer/progressive_blur_geometry.dart';
+import 'package:liquid_glass_widgets/types/progressive_blur_direction.dart';
 
 const _size = 300.0;
 
@@ -56,7 +57,7 @@ void main() {
             pass: pass,
             strip: strip,
             // Not known, so that the shader takes it as it is.
-            layer: Size.zero,
+            layerSize: Size.zero,
             box: const Rect.fromLTWH(0, 0, _size, _size),
             sigma: 20,
             falloff: 1.2,

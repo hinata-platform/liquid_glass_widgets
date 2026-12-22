@@ -326,27 +326,42 @@ void main() {
     test('progressive_blur splits both axes and stops at 3*sigma', () {
       expect(progBlur, contains('const float kReach = 3.0;'));
       expect(progBlur, contains('const float kAlongStride = 12.0;'));
+      expect(progBlur, contains('const float kAlongVariance = 36.0;'));
       expect(
         progBlur,
         contains('floor(min(sigma / 3.0, 2.45 * sqrt(sigma)) + 0.5)'),
       );
-      // Every loop has a break of its own, except for the 17 whole pixels of a
-      // B-spline that is read without linear filtering.
-      expect('i <= kMaxTaps'.allMatches(progBlur).length, 3);
+
+      // How far each loop goes, and that it stops there. The only loop without a break of
+      // its own is the one over the 17 whole pixels of a B-spline that is read without
+      // linear filtering.
+      expect(
+        RegExp(r'float taps = (.*);').allMatches(progBlur).map((m) => m[1]),
+        [
+          'ceil((stride - 1.0) / uTapPx)',
+          'min(ceil(kReach * sqrt(variance) / stride), float(kMaxTaps))',
+          'min(ceil(kReach * sigma / uTapPx), float(kMaxTaps))',
+        ],
+      );
+      expect(
+          'for (int i = 1; i <= kMaxTaps; i++)'.allMatches(progBlur).length, 3);
       expect('if (float(i) > taps) {'.allMatches(progBlur).length, 3);
+      expect('for ('.allMatches(progBlur).length, 4);
+      expect(progBlur, contains('for (int i = 1; i <= 17; i++)'));
 
       // What a pixel at the strong edge reads in the four passes, for the default
       // sigma of 18 on a 3x screen. One pass per axis would read 326 pixels, two per
       // tap.
       const sigma = 18 * 3.0;
-      final n = (math.min(sigma / 3, 2.45 * math.sqrt(sigma)) + 0.5).floor();
+      final stride =
+          (math.min(sigma / 3, 2.45 * math.sqrt(sigma)) + 0.5).floor();
       int taps(double variance, num stride) =>
           1 + 2 * (3 * math.sqrt(variance) / stride).ceil();
       final reads = [
         1 + 2 * 'TAP('.allMatches(progBlur).skip(1).length,
         taps(sigma * sigma - 36, 12),
-        1 + 2 * ((n - 1) / 2).ceil(),
-        taps(sigma * sigma - (n * n - 1) / 6, n),
+        1 + 2 * ((stride - 1) / 2).ceil(),
+        taps(sigma * sigma - (stride * stride - 1) / 6, stride),
       ];
       expect(reads, [19, 29, 19, 19]);
     });
