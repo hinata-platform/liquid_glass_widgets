@@ -27,8 +27,7 @@ class _Checkerboard extends CustomPainter {
 
 /// The engine runs every blur pass but the last one over the whole layer that the strip is
 /// in. A strip that has no layer of its own can have plenty of page around it, where
-/// nothing of the blur is ever shown. The passes must leave it alone instead of
-/// blurring it at full strength.
+/// nothing of the blur is ever shown. The passes must not do any work there.
 ///
 /// Needs Impeller (`flutter test --enable-impeller`).
 void main() {
@@ -37,7 +36,7 @@ void main() {
   for (final direction in ProgressiveBlurDirection.values) {
     for (final pass in [0, 2]) {
       testWidgets(
-        'blurs nothing outside the strip, ${direction.name}, '
+        'writes nothing outside the strip, ${direction.name}, '
         '${pass == 0 ? 'along' : 'across'} the gradient',
         skip: skip,
         (tester) async {
@@ -98,8 +97,8 @@ void main() {
           // Across the gradient, the pass expects the border that the engine puts
           // around the result of the one before. There is none here, so it reads one
           // pixel off at the very edge.
-          final outside = strip.inflate(8);
-          var changed = 0;
+          final outside = strip.inflate(2);
+          var written = 0;
           var blurred = 0;
           for (var y = 2; y < _size - 2; y++) {
             for (var x = 2; x < _size - 2; x++) {
@@ -108,12 +107,12 @@ void main() {
               final at = Offset(x + 0.5, y + 0.5);
               if (strip.contains(at)) {
                 if (d > 64) blurred++;
-              } else if (!outside.contains(at) && d > 2) {
-                changed++;
+              } else if (!outside.contains(at) && after.getUint8(i + 3) > 0) {
+                written++;
               }
             }
           }
-          expect(changed, 0, reason: 'pixels changed outside the strip');
+          expect(written, 0, reason: 'nothing outside the strip');
           expect(blurred, greaterThan(1000), reason: 'the strip is blurred');
         },
       );

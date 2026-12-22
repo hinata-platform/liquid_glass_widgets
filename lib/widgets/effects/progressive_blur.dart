@@ -1,4 +1,3 @@
-import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
@@ -203,7 +202,8 @@ class _ProgressiveBlurState extends State<ProgressiveBlur> {
       shaders: shaders,
       maxSigma: widget.maxSigma,
       // For example an animation that swings past its end.
-      falloff: math.max(0, widget.falloff),
+      // Neither below 0 nor NaN.
+      falloff: widget.falloff > 0 ? widget.falloff : 0,
       direction: widget.direction,
       devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
       backdropKey: widget.backdropKey,

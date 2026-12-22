@@ -35,7 +35,7 @@ uniform vec2 uSize;          // 0,1    size of the input (engine)
 uniform float uMaxSigma;     // 2      sigma at the strong edge
 uniform float uFalloff;      // 3      gradient gamma
 uniform float uDirection;    // 4      strong edge: 0 top,1 bottom,2 left,3 right
-uniform float uPass;         // 5      0 to 3, see above
+uniform float uPass;         // 5      0 to 3, see above, or 4 to only copy the input
 uniform vec2 uLayerSizePx;   // 6,7    the size that the layer should have
 uniform vec2 uStripOriginPx; // 8,9    top left of the strip
 uniform vec2 uStripSizePx;   // 10,11  size of the strip
@@ -46,7 +46,7 @@ uniform float uSqueezedPx;   // 13     how many squeezed lines this pass writes,
                              //        strong end of uBoxPx
 uniform float uTapPx;        // 14     pixels a tap reads: 2 with linear filtering,
                              //        else 1
-uniform vec4 uWorkPx;        // 15..18 the pixels that this pass has to blur (l,t,r,b)
+uniform vec4 uWorkPx;        // 15..18 the pixels that the next pass reads (l,t,r,b)
 uniform vec4 uBoxPx;         // 19..22 the pixels that it may read (l,t,r,b)
 uniform vec4 uCornerRectPx;  // 23..26 enclosing rounded clip rect (l,t,r,b)
 uniform vec4 uCornerZonePx;  // 27..30 Lamé corner zone (tl,tr,br,bl)
@@ -156,17 +156,12 @@ void main() {
   // comes out smaller or larger than it should be. Everything below still counts in the
   // pixels that Dart works with. Along the gradient, the layer can also be cut, see
   // below, so what counts is its size across it. The engine puts layers on whole pixels,
-  // which can add up to two of them. Nothing is squeezed in such an image, because the
-  // lines that are left would be too far apart.
+  // which can add up to two of them.
   vec2 has = vertical ? backdrop : backdrop.yx;
   vec2 wants = vertical ? uLayerSizePx : uLayerSizePx.yx;
   float scale = has.x / max(wants.x, 1.0);
-  float split = 0.0;
-  float squeezed = 0.0;
   if (abs(has.x - wants.x) < 2.5 || has.y > scale * wants.y + 2.0) {
     scale = 1.0;
-    split = uSplitPx;
-    squeezed = uSqueezedPx;
   }
   backdrop /= scale;
 
@@ -195,13 +190,12 @@ void main() {
   uvScale.y = -uvScale.y;
 #endif
 
-  vec4 color = texture(uTexture, uvOrigin + inside * uvScale);
-
-  // Where a pass has nothing to blur, it copies its input.
-  //
   // main() has a single exit: early returns next to texture samplers can break
   // shader compilation on Windows (see flutter/flutter#190809).
-  if (fragPx.x > uWorkPx.x && fragPx.y > uWorkPx.y && fragPx.x < uWorkPx.z && fragPx.y < uWorkPx.w) {
+  vec4 color = vec4(0.0);
+  if (uPass > 3.5) {
+    color = texture(uTexture, uvOrigin + inside * uvScale);
+  } else if (fragPx.x > uWorkPx.x && fragPx.y > uWorkPx.y && fragPx.x < uWorkPx.z && fragPx.y < uWorkPx.w) {
     bool alongPass = uPass < 1.5;
     bool isFirst = uPass < 0.5 || (uPass > 1.5 && uPass < 2.5);  // of its axis
     bool isLast = uPass > 2.5;
@@ -212,14 +206,14 @@ void main() {
     float start = fromEnd ? ends.y : ends.x;
     float place = vertical ? fragPx.y : fragPx.x;
     float away = towardsSharp * (place - start);
-    bool isSqueezed = away < squeezed;
+    bool isSqueezed = away < uSqueezedPx;
     place = isSqueezed ? start + towardsSharp * kSqueeze * away : place;
 
     // How strong the blur is there.
     float depth = vertical ? uStripSizePx.y : uStripSizePx.x;
     float along = place - (vertical ? uStripOriginPx.y : uStripOriginPx.x);
     along = fromEnd ? depth - along : along;  // from the strong edge
-    bool isStrong = along < split;
+    bool isStrong = along < uSplitPx;
     float sigma = uMaxSigma * pow(max(1.0 - clamp(along / depth, 0.0, 1.0), 1e-5), uFalloff);
 
     // The last pass finds the strong part between two squeezed lines. Linear filtering
@@ -248,10 +242,20 @@ void main() {
     // anti-aliased fringe of a clip. Then it gets the colour of the closest one inside.
     float own = alongPass ? place : side;
     float at = clamp(own, limits.x + edge, limits.y - edge);
-    if ((isLast && isStrong) || (!isSqueezed && at != own)) {
-      color = texture(uTexture, line + axis * at);
+
+    // Nothing reads the lines that the squeezed ones stand for. The last of them is there
+    // because not every driver places a tap exactly, and linear filtering then blends in a
+    // bit of it.
+    bool isUnused = !isSqueezed && !isLast && along < uSplitPx - 1.0;
+
+    // A squeezed line stands for a place between two pixels, so the first pass has no pixel
+    // in the middle. The second one begins with the squeezed line itself.
+    bool isBetween = alongPass && isFirst && isSqueezed;
+    if (!isUnused && !isBetween) {
+      float middle = alongPass && isSqueezed ? start + towardsSharp * away : at;
+      color = texture(uTexture, line + axis * middle);
       if (share > 0.0) {
-        color = mix(color, texture(uTexture, next + axis * at), share);
+        color = mix(color, texture(uTexture, next + axis * middle), share);
       }
     }
 
@@ -260,13 +264,11 @@ void main() {
     float stride = alongPass ? kAlongStride : floor(sigma / 3.0 + 0.5);
     float weights = 1.0;
 
-    if (!isSqueezed && !isLast && along < split - 1.0) {
-      // Nothing reads these lines. The one before the weak part is there because not every
-      // driver places a tap exactly, and linear filtering then blends in a bit of it.
-    } else if (alongPass && isFirst && isSqueezed) {
+    if (isUnused) {
+      // Nothing to do.
+    } else if (isBetween) {
       // Every pixel, with the weights of a quadratic B-spline whose knots are 12 pixels
-      // apart. A squeezed line stands for a place between two pixels.
-      color = vec4(0.0);
+      // apart.
       if (uTapPx > 1.5) {
         // As below, a tap reads two pixels.
 #define TAP(offset, weight) \

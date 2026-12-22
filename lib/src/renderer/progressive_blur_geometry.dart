@@ -34,6 +34,10 @@ const double _stride = 12;
 /// weaker blur.
 const double _splitSigma = 14;
 
+/// Up to this sigma at the strong edge, so little of a strip is strong that squeezing it
+/// saves nothing.
+const double _squeezeSigma = 18;
+
 /// The sigma that takes two passes across the gradient. The shader calculates the stride of
 /// the second one, which is three pixels from a sigma of 7.5 on. This is a bit less,
 /// because the shader only has 32 bits for a number.
@@ -91,12 +95,16 @@ Rect wholePixels(Rect rect) => Rect.fromLTRB(
       rect.bottom.roundToDouble(),
     );
 
-/// The pixels that [rect] touches, apart from rounding errors.
+/// If a clip leaves no more than this of a pixel, nothing of it is shown. The engine looks
+/// at four points in every pixel, and has the same number.
+const double _sliver = 0.124;
+
+/// The pixels that a clip to [rect] shows, even if it is only a part of them.
 Rect touchedPixels(Rect rect) => Rect.fromLTRB(
-      (rect.left + 0.01).floorToDouble(),
-      (rect.top + 0.01).floorToDouble(),
-      (rect.right - 0.01).ceilToDouble(),
-      (rect.bottom - 0.01).ceilToDouble(),
+      (rect.left + _sliver).floorToDouble(),
+      (rect.top + _sliver).floorToDouble(),
+      (rect.right - _sliver).ceilToDouble(),
+      (rect.bottom - _sliver).ceilToDouble(),
     );
 
 /// The pixels that are completely inside of [rect], apart from rounding errors.
@@ -162,15 +170,16 @@ int _linesToRead({
   return ((last + _stride - from) / _squeeze).ceil() + 1;
 }
 
-/// How long the strong part of a strip is that begins at [from], where it is cut. It is 0 if
-/// squeezing it isn't worth it, or if there is no space for the squeezed lines.
+/// How long the strong part of a strip is that is cut [from] one depth to the [end]. It is 0
+/// if squeezing it isn't worth it, or if there is no space for the squeezed lines.
 double _strongPart({
   required double sigma,
   required double falloff,
   required double length,
   required double from,
+  required double end,
 }) {
-  if (sigma <= 2 * _splitSigma) return 0;
+  if (sigma <= _squeezeSigma) return 0;
   // Between two squeezed lines, the last pass interpolates. That is off by less than half a
   // level of 8-bit colour, if the blur doesn't change too fast from one to the other. Then
   // only a stronger blur hides it.
@@ -184,28 +193,42 @@ double _strongPart({
       _splitSigma * math.max(1, math.sqrt(1.25 * slope * (2 + slope)));
   if (weakest >= sigma) return 0;
   final split = length * (1 - math.pow(weakest / sigma, 1 / falloff));
-  if (split <= from) return 0;
+  // The lines for the part that isn't cut off have to fit into it.
+  final last = math.min(split, end);
+  if (last <= from) return 0;
   final lines = _linesToRead(
     sigma: sigma,
     falloff: falloff,
     length: length,
-    split: split,
+    split: last,
     from: from,
   );
-  return lines <= split - from ? split : 0;
+  return lines <= last - from ? split : 0;
 }
 
-/// How deep in [strip] the part of it begins that is in [readable].
-double _depthOfStart(
+/// The depths in [strip] at which [part] begins and ends.
+(double, double) _depthsOf(
+  Rect part,
   Rect strip,
-  Rect readable,
   ProgressiveBlurDirection direction,
 ) =>
     switch (direction) {
-      ProgressiveBlurDirection.topToBottom => readable.top - strip.top,
-      ProgressiveBlurDirection.bottomToTop => strip.bottom - readable.bottom,
-      ProgressiveBlurDirection.leftToRight => readable.left - strip.left,
-      ProgressiveBlurDirection.rightToLeft => strip.right - readable.right,
+      ProgressiveBlurDirection.topToBottom => (
+          part.top - strip.top,
+          part.bottom - strip.top,
+        ),
+      ProgressiveBlurDirection.bottomToTop => (
+          strip.bottom - part.bottom,
+          strip.bottom - part.top,
+        ),
+      ProgressiveBlurDirection.leftToRight => (
+          part.left - strip.left,
+          part.right - strip.left,
+        ),
+      ProgressiveBlurDirection.rightToLeft => (
+          strip.right - part.right,
+          strip.right - part.left,
+        ),
     };
 
 /// [needed], but larger, so that its size only changes in steps. It stays [within] what
@@ -237,39 +260,66 @@ Rect progressiveBlurOnGrid(
   return Rect.fromLTRB(left, top, right, bottom);
 }
 
+/// [layer] without the pixels at the beginning of it that [clip] cuts, if it ends where its
+/// [input] does.
+///
+/// Up to version 3.50 of Flutter, the engine doesn't draw the input of such a layer where it
+/// is, but closer to the beginning by the part that is cut off. The shader makes up for
+/// that. But then nothing is left of the input for the last pixels.
+Rect _onWholePixels(Rect layer, Rect clip, Rect input) => Rect.fromLTRB(
+      layer.right < input.right
+          ? layer.left
+          : math.max(layer.left, (clip.left - _sliver).ceilToDouble()),
+      layer.bottom < input.bottom
+          ? layer.top
+          : math.max(layer.top, (clip.top - _sliver).ceilToDouble()),
+      layer.right,
+      layer.bottom,
+    );
+
 /// Where the passes of a strip run.
 ///
 /// The engine runs every pass but the last one over the whole layer that the strip is
 /// in. On a phone, that is millions of pixels for a strip of a few hundred rows. So the
-/// strip gets a small layer of its own (`isOwn`). `rect` is where that layer is, and
-/// `split` how long the strong part of the strip is.
+/// strip gets a small layer of its own (`isOwn`). `rect` is where that layer is, `shown` the
+/// part of the strip that it is for, and `split` how long the strong part of the strip is.
 ///
-/// [strip] is where the strip is, [visible] what the clips around it leave of it, and
-/// [readable] the pixels that the blur may read. [page] is the layer that the strip is
-/// painted into, or null if nobody knows how large that is. Then only a layer of its own is
-/// safe, and without one, `rect` is empty.
-({Rect rect, bool isOwn, double split}) progressiveBlurWorkArea({
+/// [strip] is where the strip is, [visible] what can be seen of the group that it is in, and
+/// [readable] the pixels that the blur may read. [clip] is what the clips around all of this
+/// leave. [page] is the layer that the strip is painted into, or null if nobody knows how
+/// large that is. Then only a layer of its own is safe, and without one, `rect` is empty.
+/// [isImage] says whether all of this ends up in an image that is made of a part of the page.
+({Rect rect, Rect shown, bool isOwn, double split}) progressiveBlurWorkArea({
   required Rect strip,
   required Rect visible,
   required Rect readable,
+  required Rect clip,
   required Rect? page,
   required double sigma,
   required double falloff,
   required ProgressiveBlurDirection direction,
   bool allowOwn = true,
+  bool isImage = false,
 }) {
   final length = _lengthOf(strip, direction);
-  final from = _depthOfStart(strip, readable, direction);
-  final split = _strongPart(
-    sigma: sigma,
-    falloff: falloff,
-    length: length,
-    from: from,
-  );
-  final shown = wholePixels(strip);
+  final (from, _) = _depthsOf(readable, strip, direction);
+  final all = wholePixels(strip);
+  final limits = touchedPixels(visible).intersect(page ?? Rect.largest);
+  final shown = all.intersect(limits);
+  final (_, end) = _depthsOf(shown, strip, direction);
+  // An image can end anywhere, and then some of the squeezed lines would be missing.
+  final split = isImage
+      ? 0.0
+      : _strongPart(
+          sigma: sigma,
+          falloff: falloff,
+          length: length,
+          from: from,
+          end: end,
+        );
 
   if (allowOwn) {
-    final limits = touchedPixels(visible);
+    var whole = all;
     if (page == null) {
       // The layer starts out as a copy of what is under it. That has to have everything
       // that the first pass reads past the sharp edge.
@@ -294,33 +344,46 @@ Rect progressiveBlurOnGrid(
       // steps of six pixels, because an image can have a lower pixel ratio than the screen,
       // and then the layer should end on whole pixels as well.
       final room = (math.max(0, last + 1 - length) / 6).ceil() * 6;
-      final whole = progressiveBlurSlice(
-        shown,
+      whole = progressiveBlurSlice(
+        all,
         0,
-        _lengthOf(shown, direction) + room,
+        _lengthOf(all, direction) + room,
         direction,
       );
-      final needed = whole.intersect(limits);
-      // If nothing of the strip is visible, any layer will do.
-      return (rect: needed.isEmpty ? whole : needed, isOwn: true, split: split);
     }
-    final needed = shown.intersect(limits);
-    if (needed.isEmpty) return (rect: shown, isOwn: true, split: split);
-    final rect = progressiveBlurOnGrid(
-      needed,
-      limits.intersect(page),
-      direction,
+    final needed = whole.intersect(limits);
+    // If nothing of the strip is visible, any layer will do.
+    final nothing = (rect: whole, shown: all, isOwn: true, split: 0.0);
+    if (needed.isEmpty) return nothing;
+    final input = page ?? touchedPixels(clip);
+    final rect = _onWholePixels(
+      isImage
+          ? needed
+          : progressiveBlurOnGrid(
+              needed,
+              touchedPixels(clip).intersect(input),
+              direction,
+            ),
+      clip,
+      input,
     );
-    // It saves the rest of the page in every pass but the last one. For that, the strip
-    // has to be copied one more time. If it covers most of the page, that costs more.
+    final part = shown.intersect(rect);
+    if (part.isEmpty) return nothing;
+    final own = (rect: rect, shown: part, isOwn: true, split: split);
+    if (page == null) return own;
+    // It saves the rest of the page in every pass but the last one. For that, the layer has
+    // to be copied one more time, and the strip as well. If the strip covers most of the
+    // page, that costs more.
     double area(Rect rect) => rect.width * rect.height;
     final passes = progressiveBlurPasses(sigma: sigma, split: split);
-    if ((passes.length - 1) * (area(page) - area(rect)) > area(needed)) {
-      return (rect: rect, isOwn: true, split: split);
+    if ((passes.length - 1) * (area(page) - area(rect)) >
+        area(rect) + area(part)) {
+      return own;
     }
   }
   return (
     rect: page ?? Rect.zero,
+    shown: all,
     isOwn: false,
     split: page == null ? 0 : split,
   );
@@ -348,7 +411,7 @@ List<double> progressiveBlurUniforms({
 }) {
   final length = _lengthOf(strip, direction);
   final readable = box ?? Offset.zero & layerSize;
-  final from = _depthOfStart(strip, readable, direction);
+  final (from, _) = _depthsOf(readable, strip, direction);
   final squeezed = switch (pass) {
     0 when split > 0 => _linesToRead(
         sigma: sigma,
@@ -361,17 +424,9 @@ List<double> progressiveBlurUniforms({
     _ => 0,
   };
 
-  // The part of the layer that the pass has to blur. One more pixel is for a strip that
+  // Nothing reads or shows more of the layer than the strip. One more pixel is for one that
   // doesn't begin or end on a whole pixel.
-  final lines = progressiveBlurSlice(
-    strip,
-    -1,
-    pass == 1 ? from + squeezed : length + 1,
-    direction,
-  );
-  final work = direction.isVertical
-      ? Rect.fromLTRB(lines.left - 1, lines.top, lines.right + 1, lines.bottom)
-      : Rect.fromLTRB(lines.left, lines.top - 1, lines.right, lines.bottom + 1);
+  final work = strip.inflate(1);
 
   return <double>[
     sigma,

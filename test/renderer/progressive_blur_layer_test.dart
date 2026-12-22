@@ -234,6 +234,7 @@ void _tests() {
       Offset offset = Offset.zero,
       EdgeInsets padding = EdgeInsets.zero,
       Clip clip = Clip.none,
+      FilterQuality? filterQuality = FilterQuality.medium,
     }) =>
         ColoredBox(
           color: const Color(0xFFFFFFFF),
@@ -250,7 +251,7 @@ void _tests() {
                   offset: offset,
                   child: Transform.scale(
                     scale: scale,
-                    filterQuality: FilterQuality.medium,
+                    filterQuality: filterQuality,
                     child: page,
                   ),
                 ),
@@ -299,6 +300,65 @@ void _tests() {
             lessThan(0.7),
             reason: '$direction, $scale, $offset',
           );
+        }
+      }
+    });
+
+    // Then the blur mirrors what is left of the page. That looks different from an image of
+    // all of it, but not from a page that is scaled without a filter quality.
+    testWidgets(
+      'does not show where the view cuts off its strong end',
+      skip: skip,
+      (tester) async {
+        await setView(tester, size, 3);
+        for (final direction in ProgressiveBlurDirection.values) {
+          Widget page(FilterQuality? filterQuality) => Transform.scale(
+                scale: 1.2,
+                filterQuality: filterQuality,
+                child: dashedPage([strip(direction)]),
+              );
+          // The outermost pixels of such a page can stay sharp, and where the blur is weak,
+          // the engine draws the page itself a bit different.
+          final strong = progressiveBlurSlice(
+            (Offset.zero & size).deflate(3),
+            0,
+            120,
+            direction,
+          );
+          final different = compare(
+            tester,
+            await frame(tester, page(null)),
+            await frame(tester, page(FilterQuality.medium)),
+            strong,
+          );
+          expect(different.average, lessThan(1), reason: '$direction');
+          expect(different.inside, lessThan(16), reason: '$direction');
+        }
+      },
+    );
+
+    // The clip counts in the pixels of the screen, and not in those of the page.
+    testWidgets('does not show in a small clip', skip: skip, (tester) async {
+      await setView(tester, size, 3);
+      for (final offset in const [Offset(60, 35), Offset(-60, -35)]) {
+        for (final direction in ProgressiveBlurDirection.values) {
+          Widget page(FilterQuality? filterQuality) => scaled(
+                dashedPage([strip(direction, inset: const EdgeInsets.all(5))]),
+                scale: 1,
+                offset: offset,
+                padding: const EdgeInsets.fromLTRB(20, 40, 30, 50),
+                clip: Clip.hardEdge,
+                filterQuality: filterQuality,
+              );
+          final different = compare(
+            tester,
+            await frame(tester, page(null)),
+            await frame(tester, page(FilterQuality.medium)),
+            Offset.zero & size,
+          );
+          final reason = '$direction, $offset';
+          expect(different.average, lessThan(0.6), reason: reason);
+          expect(different.inside, lessThan(16), reason: reason);
         }
       }
     });
@@ -824,23 +884,29 @@ void _tests() {
       skip: skip,
       (tester) async {
         await setView(tester, const Size(900, 1200), 3);
-        final strip = still();
-        final sizes = {<Size>{}, <Size>{}};
-        const frames = 60;
-        for (var i = 0; i < frames; i++) {
-          await tester.pumpWidget(moved(Offset(i * -4.0, 100), strip));
-          final own = blur(tester).debugLayer!.firstChild! as ClipPathLayer;
-          final inner = (own.firstChild! as BackdropFilterLayer).firstChild!
-              as ClipRectLayer;
-          sizes.first.add(wholePixels(
-            Offset.zero & own.clipPath!.getBounds().size * 3,
-          ).size);
-          sizes.last.add(wholePixels(
-            Offset.zero & inner.clipRect!.size * 3,
-          ).size);
-        }
-        for (final some in sizes) {
-          expect(some.length, inInclusiveRange(2, frames ~/ 6));
+        for (final opacity in const [1.0, 0.997]) {
+          final strip = Opacity(opacity: opacity, child: still());
+          final sizes = {<Size>{}, <Size>{}};
+          const frames = 60;
+          for (var i = 0; i < frames; i++) {
+            await tester.pumpWidget(moved(Offset(i * -4.0, 100), strip));
+            final own = blur(tester).debugLayer!.firstChild! as ClipPathLayer;
+            final inner = (own.firstChild! as BackdropFilterLayer).firstChild!
+                as ClipRectLayer;
+            sizes.first.add(wholePixels(
+              Offset.zero & own.clipPath!.getBounds().size * 3,
+            ).size);
+            sizes.last.add(wholePixels(
+              Offset.zero & inner.clipRect!.size * 3,
+            ).size);
+          }
+          for (final some in sizes) {
+            expect(
+              some.length,
+              inInclusiveRange(2, frames ~/ 6),
+              reason: 'opacity $opacity',
+            );
+          }
         }
       },
     );
@@ -952,8 +1018,17 @@ void _tests() {
     skip: skip,
     (tester) async {
       await setView(tester, const Size(600, 900), 3);
-      for (final behavior in const [Clip.hardEdge, Clip.antiAlias]) {
-        for (var px = 0.0; px < 1; px += 0.125) {
+      for (final (radius, behavior) in const [
+        (0.0, Clip.hardEdge),
+        (0.0, Clip.antiAlias),
+        (12.0, Clip.antiAlias),
+      ]) {
+        // The engine rounds the last eighth of a pixel up, and only there does it matter how
+        // exactly.
+        for (final px in [
+          for (var i = 0; i < 8; i++) i / 8,
+          for (var i = 0; i < 8; i++) 0.88 + i / 64,
+        ]) {
           Widget page({required bool isBlurred}) => dashedPage([
                 Positioned(
                   left: (60 + px) / 3,
@@ -961,9 +1036,7 @@ void _tests() {
                   width: 140,
                   height: 160,
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(
-                      behavior == Clip.hardEdge ? 0 : 12,
-                    ),
+                    borderRadius: BorderRadius.circular(radius),
                     clipBehavior: behavior,
                     child: Stack(
                       children: [
@@ -987,7 +1060,11 @@ void _tests() {
             await frame(tester, page(isBlurred: true)),
             const Rect.fromLTRB(90, 332, 440, 356),
           );
-          expect(different.average, lessThan(4), reason: '$behavior, $px px');
+          expect(
+            different.average,
+            lessThan(4),
+            reason: '$behavior, radius $radius, $px px',
+          );
         }
       }
     },
@@ -1092,6 +1169,62 @@ void _tests() {
               expect(different.average, lessThan(1), reason: reason);
               expect(different.inside, lessThan(16), reason: reason);
             }
+          }
+        }
+      }
+    },
+  );
+
+  // The box of the group stays where it is.
+  testWidgets(
+    'does not show where something has been moved in a group',
+    skip: skip,
+    (tester) async {
+      await setView(tester, const Size(400, 600), 2);
+      final groups = <String, Widget Function(Widget child)>{
+        'FadeTransition': (child) => FadeTransition(
+              opacity: const AlwaysStoppedAnimation(0.997),
+              child: child,
+            ),
+        'BackdropFilter': (child) => BackdropFilter(
+              filter: ui.ImageFilter.matrix(Matrix4.identity().storage),
+              child: child,
+            ),
+      };
+      final moves = <String, Widget Function(Widget child)>{
+        'SlideTransition': (child) => SlideTransition(
+              position: const AlwaysStoppedAnimation(Offset(0.1, -0.2)),
+              child: child,
+            ),
+        'ScaleTransition': (child) => ScaleTransition(
+              scale: const AlwaysStoppedAnimation(1.25),
+              child: child,
+            ),
+      };
+      for (final direction in ProgressiveBlurDirection.values) {
+        Widget page(Widget Function(Widget child) around) => ColoredBox(
+              color: const Color(0xFF00FF00),
+              child: Center(
+                child: around(
+                  SizedBox(
+                    width: 120,
+                    height: 160,
+                    child: ClipRect(child: dashedPage([strip(direction)])),
+                  ),
+                ),
+              ),
+            );
+        for (final MapEntry(key: name, value: group) in groups.entries) {
+          for (final MapEntry(key: how, value: move) in moves.entries) {
+            final different = compare(
+              tester,
+              await frame(tester, page((child) => move(group(child)))),
+              await frame(tester, page((child) => group(move(child)))),
+              const Rect.fromLTWH(0, 0, 400, 600),
+            );
+            final reason = '$how in $name, $direction';
+            expect(different.average, lessThan(0.6), reason: reason);
+            expect(different.inside, lessThan(16), reason: reason);
           }
         }
       }
@@ -1479,7 +1612,7 @@ void _tests() {
 
   // For example an animation that swings past its end.
   testWidgets(
-    'takes a falloff below 0 as 0',
+    'takes a falloff that makes no sense as 0',
     skip: skip,
     (tester) async {
       await setView(tester, const Size(600, 900), 3);
@@ -1494,6 +1627,7 @@ void _tests() {
           ]);
       final expected = await frame(tester, page(0));
       expect(await frame(tester, page(-0.05)), expected);
+      expect(await frame(tester, page(double.nan)), expected);
       expect(expected, isNot(await frame(tester, page(1))));
     },
   );

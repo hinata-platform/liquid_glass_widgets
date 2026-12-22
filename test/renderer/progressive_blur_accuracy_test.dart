@@ -325,6 +325,63 @@ void main() {
     }
   }
 
+  // Two passes share the variance of the blur, along the gradient and across it. If their
+  // shares don't add up, that is hard to see, but not hard to measure.
+  for (final sigma in const [9.0, 20.0, 40.0]) {
+    testWidgets(
+      'is as wide as a gaussian with a sigma of $sigma px',
+      skip: skip,
+      (tester) async {
+        await setView(tester, const Size(600, 600), 1);
+        for (final direction in ProgressiveBlurDirection.values) {
+          for (final isRow in const [true, false]) {
+            // A bar in the middle. With a falloff of 0, the blur is the same everywhere.
+            final width = 3 * sigma;
+            final blurred = await frameOf(
+              tester,
+              ColoredBox(
+                color: const Color(0xFFFFFFFF),
+                child: Stack(
+                  alignment: Alignment.center,
+                  textDirection: TextDirection.ltr,
+                  children: [
+                    SizedBox(
+                      width: isRow ? 600 : width,
+                      height: isRow ? width : 600,
+                      child: const ColoredBox(color: Color(0xFF000000)),
+                    ),
+                    Positioned.fill(
+                      child: ProgressiveBlur(
+                        maxSigma: sigma,
+                        falloff: 0,
+                        direction: direction,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+            var all = 0.0;
+            var spread = 0.0;
+            for (var i = 0; i < 600; i++) {
+              final pixel = isRow ? i * 600 + 300 : 300 * 600 + i;
+              final dark = 255 - blurred[pixel * 4];
+              all += dark;
+              spread += dark * math.pow(i - 299.5, 2);
+            }
+            final variance = spread / all - (width * width - 1) / 12;
+            // The passes end a bit past three sigma, which makes it a tiny bit narrower.
+            expect(
+              math.sqrt(variance) / sigma,
+              inInclusiveRange(0.985, 0.998),
+              reason: '$direction, ${isRow ? 'rows' : 'columns'}',
+            );
+          }
+        }
+      },
+    );
+  }
+
   for (final direction in ProgressiveBlurDirection.values) {
     testWidgets(
       'blurs like a gaussian in an image, ${direction.name}',

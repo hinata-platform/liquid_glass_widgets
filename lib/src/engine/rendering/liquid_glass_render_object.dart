@@ -153,6 +153,7 @@ bool _isTranslucentOpacityNode(RenderObject cursor) {
   required bool includeOpacityAsPassRect,
   required bool suppressPassRectInOpacity,
   required bool computePassRect,
+  bool cutToSurface = true,
 }) {
   RenderObject? cursor = node.parent;
   bool passedThroughGlassShape = false;
@@ -216,6 +217,9 @@ bool _isTranslucentOpacityNode(RenderObject cursor) {
       passNode.getTransformTo(filterTransform?.child),
       passLocal!,
     );
+    if (!cutToSurface) {
+      return (passRect: global, inOpacityPass: inOpacityPass);
+    }
     final surfaceSize = filterTransform != null
         ? filterTransform.size
         : (rootSurfaceSize ?? _rootSurfaceSizeOf(node));
@@ -255,10 +259,14 @@ bool _isTranslucentOpacityNode(RenderObject cursor) {
 ///      [Clip.antiAliasWithSaveLayer].
 ///   5. A [RenderTransform] with non-null `filterQuality` (e.g.
 ///      `CupertinoSheetRoute`'s `ScaleTransition`).
+///
+/// The rect ends where the enclosing surface does, unless [cutToSurface] is
+/// `false`. An image of a part of the page also shows what is past that.
 Rect? findEnclosingBackdropPassRect(
   RenderObject node, {
   Size? rootSurfaceSize,
   bool includeOpacity = true,
+  bool cutToSurface = true,
 }) =>
     _walkEnclosingPass(
       node,
@@ -266,6 +274,7 @@ Rect? findEnclosingBackdropPassRect(
       includeOpacityAsPassRect: includeOpacity,
       suppressPassRectInOpacity: false,
       computePassRect: true,
+      cutToSurface: cutToSurface,
     ).passRect;
 
 /// Returns `true` when [cursor] opens an Impeller compositor pass recognised by
@@ -280,6 +289,31 @@ bool isBackdropPassBoundary(
         ) !=
         null ||
     _isTranslucentOpacityNode(cursor);
+
+/// The outermost box between [node] and the pass of
+/// [findEnclosingBackdropPassRect] that a transform moves, for example the
+/// child of a [SlideTransition] in a [FadeTransition]. It can stick out of the
+/// box that opens the pass. Returns `null` if nothing is moved in there.
+RenderBox? findMovedBoxInBackdropPass(RenderObject node) {
+  RenderBox? moved;
+  var passedThroughGlassShape = false;
+  for (var cursor = node.parent; cursor != null; cursor = cursor.parent) {
+    if (cursor is RenderLiquidGlass) {
+      passedThroughGlassShape = true;
+    } else if (_isImageFilterTransform(cursor) ||
+        isBackdropPassBoundary(
+          cursor,
+          passedThroughGlassShape: passedThroughGlassShape,
+        )) {
+      break;
+    } else if (cursor
+        case RenderTransform(:final child?) ||
+            RenderFractionalTranslation(:final child?)) {
+      moved = child;
+    }
+  }
+  return moved;
+}
 
 /// Returns `true` when [node] sits inside an enclosing translucent
 /// [RenderOpacity], [RenderSliverOpacity], or [RenderAnimatedOpacityMixin]
