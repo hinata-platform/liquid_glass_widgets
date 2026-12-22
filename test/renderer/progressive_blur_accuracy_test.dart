@@ -332,14 +332,15 @@ void main() {
       (tester) => check(tester, direction: direction, isImage: true),
     );
 
-    // Too strong for the squeezed lines, and one pass can't read that many pixels.
+    // The strip is too short for the squeezed lines, and one pass can't read that many
+    // pixels.
     testWidgets(
       'comes close to a gaussian if it is extremely strong, ${direction.name}',
       skip: skip,
       (tester) => check(
         tester,
         content: _Content.bars,
-        strip: const _Strip(190, sigma: 100),
+        strip: const _Strip(56, sigma: 100),
         direction: direction,
         average: 0.6,
       ),
