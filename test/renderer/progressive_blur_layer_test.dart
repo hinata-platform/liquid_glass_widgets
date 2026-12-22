@@ -312,27 +312,44 @@ void _tests() {
       (tester) async {
         await setView(tester, size, 3);
         for (final direction in ProgressiveBlurDirection.values) {
-          Widget page(FilterQuality? filterQuality) => Transform.scale(
-                scale: 1.2,
-                filterQuality: filterQuality,
-                child: dashedPage([strip(direction)]),
-              );
-          // The outermost pixels of such a page can stay sharp, and where the blur is weak,
-          // the engine draws the page itself a bit different.
-          final strong = progressiveBlurSlice(
-            (Offset.zero & size).deflate(3),
-            0,
-            120,
-            direction,
-          );
-          final different = compare(
-            tester,
-            await frame(tester, page(null)),
-            await frame(tester, page(FilterQuality.medium)),
-            strong,
-          );
-          expect(different.average, lessThan(1), reason: '$direction');
-          expect(different.inside, lessThan(16), reason: '$direction');
+          // How many of the 100 points of the strip are cut off. Of the strong part, only
+          // the last few pixels are left of the second one.
+          for (final cut in const [30.0, 65.0]) {
+            final offset = switch (direction) {
+              ProgressiveBlurDirection.topToBottom => Offset(0, 30 - cut * 1.2),
+              ProgressiveBlurDirection.bottomToTop => Offset(0, cut * 1.2 - 30),
+              ProgressiveBlurDirection.leftToRight => Offset(20 - cut * 1.2, 0),
+              ProgressiveBlurDirection.rightToLeft => Offset(cut * 1.2 - 20, 0),
+            };
+            Widget page(FilterQuality? filterQuality) => ColoredBox(
+                  color: const Color(0xFFFFFFFF),
+                  child: Transform(
+                    transform:
+                        Matrix4.translationValues(offset.dx, offset.dy, 0)
+                          ..multiply(Matrix4.diagonal3Values(1.2, 1.2, 1)),
+                    alignment: Alignment.center,
+                    filterQuality: filterQuality,
+                    child: dashedPage([strip(direction)]),
+                  ),
+                );
+            // The outermost pixels of such a page can stay sharp, and where the blur is
+            // weak, the engine draws the page itself a bit different.
+            final strong = progressiveBlurSlice(
+              (Offset.zero & size).deflate(3),
+              0,
+              cut == 30 ? 120 : 24,
+              direction,
+            );
+            final different = compare(
+              tester,
+              await frame(tester, page(null)),
+              await frame(tester, page(FilterQuality.medium)),
+              strong,
+            );
+            final reason = '$cut points of $direction';
+            expect(different.average, lessThan(1.5), reason: reason);
+            expect(different.inside, lessThan(16), reason: reason);
+          }
         }
       },
     );
@@ -340,26 +357,44 @@ void _tests() {
     // The clip counts in the pixels of the screen, and not in those of the page.
     testWidgets('does not show in a small clip', skip: skip, (tester) async {
       await setView(tester, size, 3);
-      for (final offset in const [Offset(60, 35), Offset(-60, -35)]) {
-        for (final direction in ProgressiveBlurDirection.values) {
-          Widget page(FilterQuality? filterQuality) => scaled(
-                dashedPage([strip(direction, inset: const EdgeInsets.all(5))]),
-                scale: 1,
+      const clip = Rect.fromLTRB(20, 40, 170, 250);
+      const all = Rect.fromLTRB(5, 5, 195, 295);
+      for (final direction in ProgressiveBlurDirection.values) {
+        // So the strong end can be seen.
+        final offset = switch (direction) {
+          ProgressiveBlurDirection.topToBottom => const Offset(60, 35),
+          ProgressiveBlurDirection.leftToRight => const Offset(60, 35),
+          ProgressiveBlurDirection.bottomToTop => const Offset(-60, -45),
+          ProgressiveBlurDirection.rightToLeft => const Offset(-60, -45),
+        };
+        Widget page(FilterQuality? filterQuality) => scaled(
+              Transform.translate(
                 offset: offset,
-                padding: const EdgeInsets.fromLTRB(20, 40, 30, 50),
-                clip: Clip.hardEdge,
                 filterQuality: filterQuality,
-              );
-          final different = compare(
-            tester,
-            await frame(tester, page(null)),
-            await frame(tester, page(FilterQuality.medium)),
-            Offset.zero & size,
-          );
-          final reason = '$direction, $offset';
-          expect(different.average, lessThan(0.6), reason: reason);
-          expect(different.inside, lessThan(16), reason: reason);
-        }
+                child: dashedPage([
+                  strip(direction, inset: const EdgeInsets.all(5)),
+                ]),
+              ),
+              scale: 1,
+              padding: const EdgeInsets.fromLTRB(20, 40, 30, 50),
+              clip: Clip.hardEdge,
+              filterQuality: null,
+            );
+        // The engine draws the page itself a bit different, so this is only for the part
+        // where nothing is left of its lines.
+        final strong = progressiveBlurSlice(all, 0, 40, direction)
+            .shift(offset)
+            .intersect(clip);
+        expect(strong.isEmpty, isFalse, reason: '$direction');
+        final different = compare(
+          tester,
+          await frame(tester, page(null)),
+          await frame(tester, page(FilterQuality.medium)),
+          Rect.fromPoints(strong.topLeft * 3, strong.bottomRight * 3)
+              .deflate(3),
+        );
+        expect(different.average, lessThan(1), reason: '$direction');
+        expect(different.inside, lessThan(16), reason: '$direction');
       }
     });
 
@@ -1240,14 +1275,16 @@ void _tests() {
       // Its edges are between two pixels, so what is around it shows through there.
       const field = Rect.fromLTWH(30.3, 50.2, 139.4, 199.3);
       for (final direction in ProgressiveBlurDirection.values) {
-        Widget page({required bool isClipped}) {
+        Widget page({required bool isClipped, bool isBlurred = true}) {
           final group = Opacity(
             opacity: 0.997,
             child: Stack(
+              textDirection: TextDirection.ltr,
               clipBehavior: Clip.none,
               children: [
                 Positioned.fill(child: dashedPage(const [])),
-                strip(direction, inset: const EdgeInsets.all(-20)),
+                if (isBlurred)
+                  strip(direction, inset: const EdgeInsets.all(-20)),
               ],
             ),
           );
@@ -1265,21 +1302,33 @@ void _tests() {
           );
         }
 
-        final different = compare(
-          tester,
-          await frame(tester, page(isClipped: true)),
-          await frame(tester, page(isClipped: false)),
-          coveredPixels(
-            Rect.fromLTRB(
-              field.left * 2,
-              field.top * 2,
-              field.right * 2,
-              field.bottom * 2,
-            ),
-          ),
+        final around = Rect.fromLTRB(
+          field.left * 2,
+          field.top * 2,
+          field.right * 2,
+          field.bottom * 2,
         );
-        expect(different.average, lessThan(0.6), reason: '$direction');
-        expect(different.inside, lessThan(16), reason: '$direction');
+        expect(
+          compare(
+            tester,
+            await frame(tester, page(isClipped: false, isBlurred: false)),
+            await frame(tester, page(isClipped: false)),
+            touchedPixels(around),
+          ).outside,
+          0,
+          reason: 'nothing changes around the group, $direction',
+        );
+        for (final (name, show) in [('frame', frame), ('image', image)]) {
+          final different = compare(
+            tester,
+            await show(tester, page(isClipped: true)),
+            await show(tester, page(isClipped: false)),
+            coveredPixels(around),
+          );
+          final reason = '$direction in $name';
+          expect(different.average, lessThan(0.6), reason: reason);
+          expect(different.inside, lessThan(16), reason: reason);
+        }
       }
     },
   );

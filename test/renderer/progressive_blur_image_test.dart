@@ -76,7 +76,7 @@ void main() {
         'mirrored': (card) => Transform.flip(flipX: true, child: card),
         'scaled': (card) => Transform.scale(scale: 0.4, child: card),
         'scaled as an image': (card) => Transform.scale(
-              scale: 0.7,
+              scale: 1.3,
               filterQuality: FilterQuality.medium,
               child: card,
             ),
@@ -85,6 +85,10 @@ void main() {
               child: Align(widthFactor: 0.6, heightFactor: 0.5, child: card),
             ),
         'in a group': (card) => Opacity(opacity: 0.5, child: card),
+        'between two pixels': (card) => Padding(
+              padding: const EdgeInsets.only(left: 10.5, top: 7.5),
+              child: card,
+            ),
       };
       const size = Size(150, 140);
       for (final direction in ProgressiveBlurDirection.values) {
