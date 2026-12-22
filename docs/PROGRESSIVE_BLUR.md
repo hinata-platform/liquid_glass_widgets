@@ -67,7 +67,9 @@ pass 3   across it            reads every 18th column   19 reads
   looks almost like the next one. So between the first pass and the last one, only every
   fourth of these lines is there. No pixel is left out for that: the first pass still
   reads all of them. The last pass interpolates between the lines, and the tiny bit of
-  blur that this adds is left out of the second pass.
+  blur that this adds is left out of the second pass. In an image, and in a strip that is
+  too short or of which too little is visible, there is no space for this, and one pass
+  along the gradient does all of the work.
 - **Two pixels per read.** Where a pass has to look at every pixel, linear filtering
   reads two of them at once. Shader filters have that since Flutter 3.50. On older
   versions, the shader reads almost twice as often for the same result.
@@ -114,10 +116,10 @@ any further. These edges work like mirrors, as they do for a `BackdropFilter` wi
 blur at its rounded corners.
 
 This means that a strip which is cut by a clip, or by the end of the screen, blurs what is
-visible. In an image of a card that has only scrolled halfway into view, the blur ends
-where the screen did. And if an image is to end in the middle of a strip, put a `ClipRect`
-around its content. Only the engine knows where the image ends, so without a clip, the
-strip is not blurred the right way there.
+visible. An image of a part of the page, such as a card, doesn't depend on what is around
+that part, or on whether it has scrolled out of view. But if the image is to end in the
+middle of a strip, put a `ClipRect` around its content. Only the engine knows where the
+image ends, so without a clip, the strip is not blurred the right way there.
 
 An ancestor may move, scale, mirror and turn the strip. Turned by an angle that isn't a
 quarter, the gradient follows the axis of the screen that comes closest.
