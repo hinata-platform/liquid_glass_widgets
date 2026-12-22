@@ -32,11 +32,21 @@ void main() {
     test('shares its constants', () {
       expect(inDart('_reach'), inShader('kReach'));
       expect(inDart('_stride'), inShader('kAlongStride'));
+      expect(inDart('_squeeze'), inShader('kSqueeze'));
+      // That of the B-spline, and that of interpolating between squeezed lines.
+      final squeeze = inShader('kSqueeze');
+      final interpolated = [
+        for (var i = 0.5; i < squeeze; i++)
+          ((i / squeeze - 0.5) % 1) * (1 - (i / squeeze - 0.5) % 1),
+      ].reduce((a, b) => a + b);
+      expect(
+        inShader('kAlongVariance'),
+        3 * math.pow(inShader('kAlongStride'), 2) / 12 + interpolated * squeeze,
+      );
       expect(shader, contains('isFirst && sigma > $progressiveBlurMinSigma)'));
       // From this sigma on, the shader rounds the stride across the gradient to three.
-      expect(shader, contains('floor(min(sigma / 3.0, '));
-      expect(shader, contains('sqrt(sigma)) + 0.5)'));
-      expect(shader, contains(' : stride > 2.5;'));
+      expect(shader, contains('floor(sigma / 3.0 + 0.5)'));
+      expect('stride > 2.5)'.allMatches(shader), hasLength(2));
       expect(inDart('_acrossSplitSigma'), closeTo(7.5, 0.02));
       expect(inDart('_acrossSplitSigma'), lessThan(7.5));
     });
@@ -112,6 +122,14 @@ void main() {
         progressiveBlurWorkArea(
           strip: strip,
           visible: visible,
+          readable: coveredPixels(visible).intersect(
+            progressiveBlurSlice(
+              wholePixels(strip),
+              0,
+              double.infinity,
+              direction,
+            ),
+          ),
           page: page,
           sigma: sigma,
           falloff: falloff,
@@ -119,22 +137,39 @@ void main() {
           allowOwn: allowOwn,
         );
 
-    test('is the strip and some room past its sharp edge', () {
+    test('is the strip if the first pass can read the page', () {
       for (final direction in ProgressiveBlurDirection.values) {
-        final isVertical = direction == down || direction == up;
+        final strip = direction.isVertical
+            ? const Rect.fromLTWH(0, 600, 1280, 320)
+            : const Rect.fromLTWH(600, 0, 320, 1280);
+        final (:rect, :isOwn, :split) = area(
+          strip: strip,
+          direction: direction,
+          page: const Rect.fromLTWH(0, 0, 1280, 1280),
+        );
+        expect(isOwn, isTrue);
+        expect(rect, strip);
+        // Up to a sigma of 14, which is where one pass is enough.
+        expect(split, inInclusiveRange(214, 218));
+      }
+    });
+
+    test('has room past the sharp edge if it starts out as a copy', () {
+      for (final direction in ProgressiveBlurDirection.values) {
+        final isVertical = direction.isVertical;
         final strip = isVertical
-            ? const Rect.fromLTWH(0, 600, 1280, 300)
-            : const Rect.fromLTWH(600, 0, 300, 1280);
-        final (:rect, :isOwn, :split) =
+            ? const Rect.fromLTWH(0, 600, 1280, 100)
+            : const Rect.fromLTWH(600, 0, 100, 1280);
+        final (:rect, :isOwn, split: _) =
             area(strip: strip, direction: direction, page: null);
         expect(isOwn, isTrue);
-        // Up to a sigma of 14, which is where one pass is enough.
-        expect(split, inInclusiveRange(200, 205));
-        final room = (isVertical ? rect.height : rect.width) - 300;
-        expect(room, inInclusiveRange(54, 66));
+        final room = (isVertical ? rect.height : rect.width) - 100;
+        // The strong edge reads three sigma, which is 162 pixels, and then the second pass
+        // and the B-spline go a step further.
+        expect(room, inInclusiveRange(62 + 12 + 18, 62 + 12 + 18 + 12));
         // An image can have a pixel ratio of 1, 1.5 or 2 instead of 3.
         expect(room % 6, 0);
-        expect(rect, progressiveBlurSlice(strip, 0, 300 + room, direction));
+        expect(rect, progressiveBlurSlice(strip, 0, 100 + room, direction));
       }
     });
 
@@ -161,7 +196,7 @@ void main() {
     // engine makes new textures for every new size.
     test('changes its size only in steps', () {
       for (final direction in ProgressiveBlurDirection.values) {
-        final isVertical = direction == down || direction == up;
+        final isVertical = direction.isVertical;
         final strip = isVertical
             ? const Rect.fromLTWH(0, 600, 1280, 300)
             : const Rect.fromLTWH(100, 0, 300, 1280);
@@ -181,57 +216,98 @@ void main() {
       }
     });
 
-    test('is not split without room for the lines that are stored', () {
-      double split(double bottom) =>
-          area(visible: Rect.fromLTRB(0, 0, 1280, bottom)).split;
-      expect(split(980), isPositive);
-      expect(split(940), 0);
-      expect(
-        area(
-          visible: const Rect.fromLTRB(0, 560, 1280, 2400),
-          direction: up,
-        ).split,
-        0,
-      );
-    });
-
-    test('is not split where the blur is weak', () {
+    test('squeezes nothing where the blur is weak', () {
       expect(area(sigma: 28).split, 0);
-      expect(area(sigma: 29).split, isPositive);
+      expect(area(sigma: 36).split, isPositive);
+      expect(area(falloff: 0).split, 300);
     });
 
-    test('has room for a strip that is shorter than the blur reaches', () {
-      // The strong edge reads three sigma, which is 162 pixels.
-      final (:rect, isOwn: _, :split) =
-          area(strip: const Rect.fromLTWH(0, 600, 1280, 20));
-      expect(split, isPositive);
-      expect(rect.bottom, greaterThanOrEqualTo(600 + 162 + 12));
+    test('squeezes nothing if there is no space for it in the strip', () {
+      double split(double length) =>
+          area(strip: Rect.fromLTWH(0, 600, 1280, length)).split;
+      expect(split(60), 0);
+      expect(split(100), isPositive);
+      // Past the split, nothing is squeezed. So the strip can be cut there.
+      const cut = Rect.fromLTRB(0, 700, 1280, 2400);
+      expect(area(visible: cut).split, isPositive);
+      const cutMore = Rect.fromLTRB(0, 795, 1280, 2400);
+      expect(area(visible: cutMore).split, 0);
+      // What is past the sharp edge doesn't matter.
+      const cutThere = Rect.fromLTRB(0, 0, 1280, 900);
+      expect(area(visible: cutThere).split, area().split);
     });
 
-    test('has every line that the blur reads', () {
+    // The passes find what they need: the last one finds a squeezed line on both sides of
+    // every pixel, the second one every 12th line up to three sigma away, and the first one
+    // everything that it reads.
+    test('has every line that the passes read', () {
       final random = math.Random(3);
-      for (var i = 0; i < 500; i++) {
+      var squeezed = 0;
+      for (var i = 0; i < 2000; i++) {
         final length = 10 + random.nextDouble() * 900;
         final sigma = 1 + random.nextDouble() * 80;
         final falloff = random.nextDouble() * 3;
         final strip = Rect.fromLTWH(0, 600, 1280, length);
-        final (:rect, :isOwn, split: _) = area(
+        final from = random.nextBool() ? 0 : random.nextInt(length.ceil());
+        final visible = Rect.fromLTRB(0, 600.0 + from, 1280, 9999);
+        final (:rect, :isOwn, :split) = area(
           strip: strip,
           sigma: sigma,
           falloff: falloff,
-          visible: Rect.largest,
+          visible: visible,
           page: null,
         );
         expect(isOwn, isTrue);
-        for (var depth = 0.5; depth < length; depth++) {
-          final here = sigma * math.pow(1 - depth / length, falloff);
+        final reason = '$length long, cut at $from, sigma $sigma, '
+            'falloff $falloff, split at $split';
+        double sigmaAt(double depth) =>
+            sigma * math.pow(math.max(0, 1 - depth / length), falloff);
+
+        for (var depth = from + 0.5; depth < length; depth++) {
+          if (depth < split) continue;
           expect(
-            strip.top + depth + 3 * here,
+            strip.top + depth + 3 * sigmaAt(depth),
             lessThanOrEqualTo(rect.bottom),
-            reason: '$length long, sigma $sigma, falloff $falloff, at $depth',
+            reason: reason,
           );
         }
+        if (split == 0) continue;
+        squeezed++;
+        List<int> lines(int pass) => [
+              progressiveBlurUniforms(
+                pass: pass,
+                strip: strip,
+                layerSize: rect.size,
+                sigma: sigma,
+                falloff: falloff,
+                direction: down,
+                split: split,
+                box: visible,
+              )[11]
+                  .round(),
+            ];
+        final written = lines(0).single;
+        final blurred = lines(1).single;
+        expect(lines(2).single, blurred, reason: reason);
+        expect(lines(3).single, 0, reason: reason);
+        // They are stored in the strong part.
+        expect(from + written, lessThanOrEqualTo(split), reason: reason);
+        // The last pixel of the strong part is between these.
+        final last = ((split - from).ceil() - 0.5) / 4;
+        expect((last - 0.5).ceil(), lessThan(blurred), reason: reason);
+        for (var line = 0; line < blurred; line++) {
+          final here = sigmaAt(from + 4 * line + 2);
+          final taps = (3 * math.sqrt(here * here - 38.75) / 12).ceil();
+          expect(line + 3 * taps, lessThan(written), reason: reason);
+        }
+        // The B-spline reads 18 pixels to each side.
+        expect(
+          visible.top + 4 * written - 2 + 18,
+          lessThanOrEqualTo(rect.bottom),
+          reason: reason,
+        );
       }
+      expect(squeezed, greaterThan(500));
     });
 
     test('is not worth it for a strip that covers most of the page', () {
@@ -344,17 +420,23 @@ void main() {
         return Rect.fromLTRB(u[13], u[14], u[15], u[16]);
       }
 
-      // The first one also stores lines past the sharp edge. The second one only has to
-      // do with the part up to the split.
-      expect(work(0, down).top, -1);
-      expect(work(0, down).bottom, inInclusiveRange(350, 360));
-      expect(work(1, down), const Rect.fromLTRB(-1, -1, 1201, 200));
-      expect(work(2, down), const Rect.fromLTRB(-1, -1, 1201, 301));
-      expect(work(3, down), work(2, down));
-      expect(work(0, up).top, inInclusiveRange(0, 10));
-      expect(work(0, up).bottom, 361);
-      expect(work(1, up), const Rect.fromLTRB(-1, 160, 1201, 361));
-      expect(work(2, up), const Rect.fromLTRB(-1, 59, 1201, 361));
+      // The second one only has to do with the squeezed lines. There is one for every
+      // fourth of the 200 in the strong part, and one more.
+      expect(work(0, down), const Rect.fromLTRB(-1, -1, 1201, 301));
+      expect(work(1, down), const Rect.fromLTRB(-1, -1, 1201, 51));
+      expect(work(2, down), work(0, down));
+      expect(work(3, down), work(0, down));
+      expect(work(0, up), const Rect.fromLTRB(-1, 59, 1201, 361));
+      expect(work(1, up), const Rect.fromLTRB(-1, 309, 1201, 361));
+    });
+
+    test('count the squeezed lines from where the strip is cut', () {
+      const cut = Rect.fromLTRB(0, 80, 1200, 360);
+      expect(uniforms(pass: 1)[11], 51);
+      expect(uniforms(pass: 1, box: cut)[11], 31);
+      final u = uniforms(pass: 1, box: cut);
+      expect(Rect.fromLTRB(u[13], u[14], u[15], u[16]).bottom, 80 + 31);
+      expect(uniforms(pass: 1, split: 0)[11], 0);
     });
   });
 

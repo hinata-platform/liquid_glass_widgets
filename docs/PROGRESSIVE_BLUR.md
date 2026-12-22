@@ -45,13 +45,13 @@ sigma follows the gradient.
 
 A gaussian reads three sigma to each side. At the default `maxSigma` of 18 on a 3x
 screen that is a square of 325 × 325 pixels, so nobody computes it in one go. The
-shader is **one axis** of the blur, and it runs several times, composed with
-`ui.ImageFilter.compose`. This is what a pixel at the strong edge takes:
+shader is **one axis** of the blur, and it runs up to four times, one pass after the
+other. This is what it takes at the strong edge:
 
 ```
-pass 0   along the gradient   blurs a little            19 reads
-pass 1   along the gradient   reads every 12th row      29 reads
-pass 2   across it            blurs a little            19 reads
+pass 0   along the gradient   blurs a little            18 reads for every 4th line
+pass 1   along the gradient   reads every 12th line     29 reads for every 4th line
+pass 2   across it            blurs a little            19 reads for every 4th line
 pass 3   across it            reads every 18th column   19 reads
 ```
 
@@ -63,33 +63,42 @@ pass 3   across it            reads every 18th column   19 reads
   pixels that the second pass reads. It removes exactly those frequencies that such a
   grid would let show through, so nothing shimmers when the content scrolls. Where
   the radius is small, one pass per axis is enough.
+- **The strong part is squeezed.** Where the blur is strong, a line across the gradient
+  looks almost like the next one. So between the first pass and the last one, only every
+  fourth of these lines is there. No pixel is left out for that: the first pass still
+  reads all of them. The last pass interpolates between the lines, and the tiny bit of
+  blur that this adds is left out of the second pass.
 - **Two pixels per read.** Where a pass has to look at every pixel, linear filtering
   reads two of them at once. Shader filters have that since Flutter 3.50. On older
-  versions, those passes read twice as often for the same result.
+  versions, the shader reads almost twice as often for the same result.
+
+```
+strong edge                                                         sharp edge
+|<----------------- strong part ----------------->|<------ weak part ------>|
+|<- squeezed ->|              unused              |                         |
+                                                split
+```
 
 The result is the gaussian itself at full resolution. Tests compare it with one that
-is computed from every pixel in double precision: it is off by less than half a level
-of 255 on average, and by less than 2.5 levels anywhere.
+is computed from every pixel in double precision: it is off by about half a level of 255
+on average, which is what rounding to whole levels costs anyway. On a GPU, no pixel is
+more than two levels off.
 
 ### A small layer of its own
 
 The engine runs every pass but the last one over the whole layer that the backdrop
 belongs to, usually the screen. For a strip of 140 points that is a lot of work for
-nothing. So the strip gets a small layer of its own, with some room past its sharp edge
-for what the blur reads there. The first pass reads the page and writes into that layer,
-and the other ones only work in there.
-
-```
-strong edge                                     sharp edge                  end
-|<------------------- strip ------------------->|<---------- room ---------->|
-|<------ two passes ----->|<----- one pass ---->|  lines past the split,     |
-                        split                      stored a second time
-```
+nothing. So the strip gets a small layer of its own. The first pass reads the page and
+writes into that layer, and the other ones only work in there.
 
 In a group, such as a sheet with an `Opacity`, or in an image, nobody knows where the
 strip is in the layer around it. Then its own layer starts out as a copy of what is under
-it, and all four passes run in there. Everything in the shader is counted from the corner
-of the layer that it reads.
+it, with some room past its sharp edge for what the blur reads there, and all four passes
+run in there. Everything in the shader is counted from the corner of the layer that it
+reads.
+
+A strip that covers most of the page doesn't get a layer of its own, because there would be
+nothing to save. One that is mirrored or turned doesn't get one either.
 
 The numbers are in `lib/src/renderer/progressive_blur_geometry.dart`, and
 `render_progressive_blur.dart` next to it puts the layers together while the frame is
@@ -106,7 +115,9 @@ blur at its rounded corners.
 
 This means that a strip which is cut by a clip, or by the end of the screen, blurs what is
 visible. In an image of a card that has only scrolled halfway into view, the blur ends
-where the screen did.
+where the screen did. And if an image is to end in the middle of a strip, put a `ClipRect`
+around its content. Only the engine knows where the image ends, so without a clip, the
+strip is not blurred the right way there.
 
 An ancestor may move, scale, mirror and turn the strip. Turned by an angle that isn't a
 quarter, the gradient follows the axis of the screen that comes closest.

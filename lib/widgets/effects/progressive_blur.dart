@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
@@ -27,9 +28,8 @@ export '../../types/progressive_blur_direction.dart';
 /// backend. `shaders/progressive_blur.frag` blurs that backdrop with a gaussian
 /// whose sigma follows the gradient, normalised over the widget's own
 /// device-pixel rectangle. It runs up to four times, twice along the gradient
-/// and then twice across it, composed into one image filter. The result is the
-/// exact gaussian at full resolution, so it neither ripples nor shimmers when
-/// the content moves.
+/// and then twice across it. The result is the exact gaussian at full
+/// resolution, so it neither ripples nor shimmers when the content moves.
 ///
 /// Drive [maxSigma] from a scroll offset to fade the blur in/out (0 → sharp).
 ///
@@ -64,7 +64,8 @@ class ProgressiveBlur extends StatefulWidget {
   final ProgressiveBlurDirection direction;
 
   /// Gradient gamma. >1 keeps the blur strong across the strong edge then eases
-  /// to sharp near the opposite edge.
+  /// to sharp near the opposite edge. Values below 0 count as 0, which is the
+  /// same blur everywhere.
   final double falloff;
 
   /// Optional [BackdropKey] allowing multiple non-overlapping [ProgressiveBlur]
@@ -201,7 +202,8 @@ class _ProgressiveBlurState extends State<ProgressiveBlur> {
     return RawProgressiveBlur(
       shaders: shaders,
       maxSigma: widget.maxSigma,
-      falloff: widget.falloff,
+      // For example an animation that swings past its end.
+      falloff: math.max(0, widget.falloff),
       direction: widget.direction,
       devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
       backdropKey: widget.backdropKey,

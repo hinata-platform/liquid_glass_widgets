@@ -7,6 +7,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:liquid_glass_widgets/src/renderer/progressive_blur_geometry.dart';
 
 /// Rows of coloured dashes with hairlines between them, and red hairlines
 /// down the page: fine detail in both axes, like text on a list.
@@ -99,15 +100,14 @@ ui.Image? _frame;
 bool _wantsFrame = false;
 bool _hasCallback = false;
 
-/// What a frame that shows [page] puts on the screen, after [elapsed].
+/// What the next frame puts on the screen, which [pump] has to bring about.
 ///
-/// A [ProgressiveBlur] is put together in a different way for an image. So this takes
-/// its picture while a frame is composited.
-Future<Uint8List> frameOf(
+/// A [ProgressiveBlur] is put together in a different way for an image. So this takes its
+/// picture while that frame is composited.
+Future<Uint8List> frameDuring(
   WidgetTester tester,
-  Widget page, {
-  Duration elapsed = Duration.zero,
-}) async {
+  Future<void> Function() pump,
+) async {
   if (!_hasCallback) {
     _hasCallback = true;
     SchedulerBinding.instance.addPersistentFrameCallback((_) {
@@ -118,14 +118,21 @@ Future<Uint8List> frameOf(
           .toImageSync(Offset.zero & view.flutterView.physicalSize);
     });
   }
-  await tester.pumpWidget(
-    Directionality(
+  _wantsFrame = true;
+  await pump();
+  return _bytesOf(tester, _frame!);
+}
+
+/// [page] in a form that [frameDuring] can take a picture of.
+///
+/// Impeller draws an image without clearing its depth buffer if it ends with a backdrop
+/// filter inside another one. A frame doesn't have that problem. So this one ends with a
+/// backdrop filter that isn't inside another one.
+Widget framePage(Widget page) => Directionality(
       textDirection: TextDirection.ltr,
       child: Stack(
         children: [
           Positioned.fill(child: page),
-          // Impeller draws an image without clearing its depth buffer if it ends with a
-          // backdrop filter inside another one. A frame doesn't have that problem.
           Positioned(
             right: 0,
             bottom: 0,
@@ -140,18 +147,26 @@ Future<Uint8List> frameOf(
           ),
         ],
       ),
-    ),
-  );
+    );
+
+/// What a frame that shows [page] puts on the screen, after [elapsed].
+Future<Uint8List> frameOf(
+  WidgetTester tester,
+  Widget page, {
+  Duration elapsed = Duration.zero,
+}) async {
+  await tester.pumpWidget(framePage(page));
   // What begins with the first frame moves from the second one on.
   await tester.pump();
-  _wantsFrame = true;
-  tester.binding.scheduleFrame();
-  await tester.pump(elapsed);
-  return _bytesOf(tester, _frame!);
+  return frameDuring(tester, () {
+    tester.binding.scheduleFrame();
+    return tester.pump(elapsed);
+  });
 }
 
-/// How far [a] and [b] are apart: on average inside of [strip] (the root of the
-/// mean square, in device pixels), and at most inside and outside of it.
+/// How far the colours of [a] and [b] are apart, from 0 to 255: on average inside of [strip]
+/// (the root of the mean square), and at most inside and outside of it. [strip] is in
+/// device pixels.
 ({double average, int inside, int outside}) compare(
   WidgetTester tester,
   Uint8List a,
@@ -170,13 +185,14 @@ Future<Uint8List> frameOf(
     final pixel = i ~/ 4;
     final at = Offset(pixel % width + 0.5, pixel ~/ width + 0.5);
     if (strip.contains(at)) {
-      squares += d * d;
+      // Pages are opaque, so the alpha would only make the average smaller.
+      if (i % 4 < 3) squares += d * d;
       inside = math.max(inside, d);
     } else {
       outside = math.max(outside, d);
     }
   }
-  final count = strip.width * strip.height * 4;
+  final count = strip.width * strip.height * 3;
   return (
     average: math.sqrt(squares / count),
     inside: inside,
@@ -217,9 +233,7 @@ class Gaussian {
 
   final double falloff;
 
-  bool get isVertical =>
-      direction == ProgressiveBlurDirection.topToBottom ||
-      direction == ProgressiveBlurDirection.bottomToTop;
+  bool get isVertical => direction.isVertical;
 
   /// The pixels that were blurred along the gradient, for every line across it.
   final Map<int, Float64List> _along = {};

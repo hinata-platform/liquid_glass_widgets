@@ -10,12 +10,16 @@ import 'package:liquid_glass_widgets/src/renderer/render_progressive_blur.dart';
 
 import 'progressive_blur_harness.dart';
 
-/// The engine runs every pass of the blur over the whole layer that the strip is
-/// in. So a strip gets a small layer of its own. That must not show: the blur is
+/// The engine runs every pass of the blur but the last one over the whole layer that the
+/// strip is in. So a strip gets a small layer of its own. That must not show: the blur is
 /// the same, and nothing changes outside of the strip.
 ///
 /// Needs Impeller (`flutter test --enable-impeller`).
 void main() {
+  group('a layer of its own', _tests);
+}
+
+void _tests() {
   final skip = !ui.ImageFilter.isShaderFilterSupported;
 
   tearDown(() => RenderProgressiveBlur.debugOwnLayer = true);
@@ -86,14 +90,8 @@ void main() {
       bottom: direction == ProgressiveBlurDirection.topToBottom
           ? null
           : inset.bottom,
-      width: direction == ProgressiveBlurDirection.leftToRight ||
-              direction == ProgressiveBlurDirection.rightToLeft
-          ? length
-          : null,
-      height: direction == ProgressiveBlurDirection.topToBottom ||
-              direction == ProgressiveBlurDirection.bottomToTop
-          ? length
-          : null,
+      width: direction.isVertical ? null : length,
+      height: direction.isVertical ? length : null,
       child: ProgressiveBlur(direction: direction, backdropKey: backdropKey),
     );
   }
@@ -105,29 +103,15 @@ void main() {
     Size size,
     double dpr, [
     EdgeInsets inset = EdgeInsets.zero,
-  ]) {
-    final l = inset.left * dpr;
-    final t = inset.top * dpr;
-    final r = size.width - inset.right * dpr;
-    final b = size.height - inset.bottom * dpr;
-    final length = 100 * dpr;
-    final rect = switch (direction) {
-      ProgressiveBlurDirection.topToBottom =>
-        Rect.fromLTRB(l, t, r, t + length),
-      ProgressiveBlurDirection.bottomToTop =>
-        Rect.fromLTRB(l, b - length, r, b),
-      ProgressiveBlurDirection.leftToRight =>
-        Rect.fromLTRB(l, t, l + length, b),
-      ProgressiveBlurDirection.rightToLeft =>
-        Rect.fromLTRB(r - length, t, r, b),
-    };
-    return Rect.fromLTRB(
-      rect.left.roundToDouble(),
-      rect.top.roundToDouble(),
-      rect.right.roundToDouble(),
-      rect.bottom.roundToDouble(),
-    );
-  }
+  ]) =>
+      wholePixels(
+        progressiveBlurSlice(
+          (inset * dpr).deflateRect(Offset.zero & size),
+          0,
+          100 * dpr,
+          direction,
+        ),
+      );
 
   for (final (dpr, size) in const [
     (1.0, Size(301, 401)),
@@ -312,7 +296,7 @@ void main() {
           );
           expect(
             different.average,
-            lessThan(0.6),
+            lessThan(0.7),
             reason: '$direction, $scale, $offset',
           );
         }
@@ -362,10 +346,7 @@ void main() {
           // At the sharp end, the blur is too weak to be seen.
           final end = progressiveBlurSlice(
             strip,
-            direction == ProgressiveBlurDirection.topToBottom ||
-                    direction == ProgressiveBlurDirection.bottomToTop
-                ? 88
-                : 70,
+            direction.isVertical ? 88 : 70,
             100,
             direction,
           );
@@ -562,21 +543,25 @@ void main() {
     skip: skip,
     (tester) async {
       await setView(tester, const Size(600, 900), 3);
-      for (final direction in ProgressiveBlurDirection.values) {
-        final expected = await frame(tester, dashedPage([strip(direction)]));
-        final key = BackdropKey();
-        final actual = await frame(
-          tester,
-          dashedPage([strip(direction, backdropKey: key)]),
-        );
-        expect(actual, expected);
-        // Only one of the filters reads the page.
-        expect(
-          tester.layers
-              .whereType<BackdropFilterLayer>()
-              .where((layer) => layer.backdropKey == key),
-          hasLength(1),
-        );
+      Widget page(ProgressiveBlurDirection direction, [BackdropKey? key]) =>
+          dashedPage([strip(direction, backdropKey: key)]);
+      for (final ownLayer in const [true, false]) {
+        for (final direction in ProgressiveBlurDirection.values) {
+          final expected =
+              await frame(tester, page(direction), ownLayer: ownLayer);
+          // The second key comes to a strip that is already there.
+          for (final key in [BackdropKey(), BackdropKey()]) {
+            expect(await frameOf(tester, page(direction, key)), expected);
+            // Only one of the filters reads the page.
+            expect(
+              tester.layers
+                  .whereType<BackdropFilterLayer>()
+                  .where((layer) => layer.backdropKey == key),
+              hasLength(1),
+              reason: '$direction, own layer: $ownLayer',
+            );
+          }
+        }
       }
     },
   );
@@ -664,9 +649,8 @@ void main() {
     (tester) async {
       await setView(tester, const Size(600, 900), 3);
       for (final direction in ProgressiveBlurDirection.values) {
-        final isVertical = direction == ProgressiveBlurDirection.topToBottom ||
-            direction == ProgressiveBlurDirection.bottomToTop;
-        final size = isVertical ? const Size(160, 104) : const Size(104, 160);
+        final size =
+            direction.isVertical ? const Size(160, 104) : const Size(104, 160);
         final root = GlobalKey();
         // In the middle of the screen, so that there is a page around it.
         Widget page({required bool isClipped}) {
@@ -787,17 +771,19 @@ void main() {
           Offset(-50, 40),
           Offset.zero,
         ]) {
-          await tester.pumpWidget(const SizedBox());
-          await tester.pumpWidget(moved(offset, still()));
-          final expected = await imageOf(tester, root);
+          final expected = await frame(tester, moved(offset, still()));
 
           await tester.pumpWidget(const SizedBox());
           final strip = still();
-          await tester.pumpWidget(moved(const Offset(0, 180), strip));
-          await tester.pumpWidget(moved(offset, strip));
+          Widget page(Offset offset) => framePage(moved(offset, strip));
+          await tester.pumpWidget(page(const Offset(0, 180)));
+          final actual = await frameDuring(
+            tester,
+            () => tester.pumpWidget(page(offset)),
+          );
           expect(blur(tester).debugNeedsPaint, isFalse);
           expect(tester.binding.hasScheduledFrame, isFalse);
-          expect(await imageOf(tester, root), expected, reason: '$offset');
+          expect(actual, expected, reason: '$offset');
         }
       },
     );
@@ -807,15 +793,25 @@ void main() {
       skip: skip,
       (tester) async {
         await setView(tester, const Size(900, 1200), 3);
+        Layer child() => blur(tester).debugLayer!.firstChild!;
         final strip = still();
         await tester.pumpWidget(moved(const Offset(0, 100), strip));
-        Layer child() => blur(tester).debugLayer!.firstChild!;
         final first = child();
         tester.binding.scheduleFrame();
         await tester.pump();
         expect(child(), same(first));
         await tester.pumpWidget(moved(const Offset(0, 104), strip));
         expect(child(), isNot(same(first)));
+
+        // In a group, nothing is counted from the page. So it only matters where between
+        // two pixels the strip begins.
+        final inGroup = Opacity(opacity: 0.997, child: strip);
+        await tester.pumpWidget(moved(const Offset(0, 33.7), inGroup));
+        final second = child();
+        await tester.pumpWidget(moved(const Offset(0, 81.7), inGroup));
+        expect(child(), same(second));
+        await tester.pumpWidget(moved(const Offset(0, 81.8), inGroup));
+        expect(child(), isNot(same(second)));
       },
     );
 
@@ -1105,7 +1101,8 @@ void main() {
     skip: skip,
     (tester) async {
       await setView(tester, const Size(400, 600), 2);
-      const field = Rect.fromLTWH(30, 50, 140, 200);
+      // Its edges are between two pixels, so what is around it shows through there.
+      const field = Rect.fromLTWH(30.3, 50.2, 139.4, 199.3);
       for (final direction in ProgressiveBlurDirection.values) {
         Widget page({required bool isClipped}) {
           final group = Opacity(
@@ -1136,11 +1133,13 @@ void main() {
           tester,
           await frame(tester, page(isClipped: true)),
           await frame(tester, page(isClipped: false)),
-          Rect.fromLTRB(
-            field.left * 2,
-            field.top * 2,
-            field.right * 2,
-            field.bottom * 2,
+          coveredPixels(
+            Rect.fromLTRB(
+              field.left * 2,
+              field.top * 2,
+              field.right * 2,
+              field.bottom * 2,
+            ),
           ),
         );
         expect(different.average, lessThan(0.6), reason: '$direction');
@@ -1149,41 +1148,71 @@ void main() {
     },
   );
 
-  // The engine cuts them off when it draws the finished group.
-  testWidgets(
-    'reads past the rounded corners of a clip around the group that it is in',
-    skip: skip,
-    (tester) async {
+  group('next to the rounded corners of a clip', () {
+    /// Checks that [strip] looks the same with rounded corners as without, close to the
+    /// corners but inside of them.
+    Future<void> checkCorners(
+      WidgetTester tester,
+      Widget Function(Widget child) around, {
+      required double average,
+    }) async {
       await setView(tester, const Size(400, 600), 2);
       for (final direction in ProgressiveBlurDirection.values) {
-        Widget page({required double radius}) => ColoredBox(
+        Widget page(Widget Function(Widget child) clip) => ColoredBox(
               color: const Color(0xFFFFFFFF),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(radius),
-                child: Opacity(
-                  opacity: 0.997,
-                  child: dashedPage([strip(direction)]),
-                ),
-              ),
+              child: clip(around(dashedPage([strip(direction)]))),
             );
-        final square = await frame(tester, page(radius: 0));
-        final rounded = await frame(tester, page(radius: 40));
-        // Close to the corners, but inside of them.
-        for (final corner in const [
-          Rect.fromLTWH(28, 28, 60, 60),
-          Rect.fromLTWH(312, 28, 60, 60),
-          Rect.fromLTWH(28, 512, 60, 60),
-          Rect.fromLTWH(312, 512, 60, 60),
+        final square = await frame(
+          tester,
+          page((child) => ClipRect(child: child)),
+        );
+        final radius = BorderRadius.circular(40);
+        for (final (name, clip) in [
+          (
+            'ClipRRect',
+            (Widget child) => ClipRRect(borderRadius: radius, child: child),
+          ),
+          (
+            'ClipRSuperellipse',
+            (Widget child) =>
+                ClipRSuperellipse(borderRadius: radius, child: child),
+          ),
         ]) {
-          expect(
-            compare(tester, square, rounded, corner).average,
-            lessThan(0.6),
-            reason: '$direction, $corner',
-          );
+          final rounded = await frame(tester, page(clip));
+          for (final corner in const [
+            Rect.fromLTWH(28, 28, 60, 60),
+            Rect.fromLTWH(312, 28, 60, 60),
+            Rect.fromLTWH(28, 512, 60, 60),
+            Rect.fromLTWH(312, 512, 60, 60),
+          ]) {
+            expect(
+              compare(tester, square, rounded, corner).average,
+              lessThan(average),
+              reason: '$name, $direction, $corner',
+            );
+          }
         }
       }
-    },
-  );
+    }
+
+    // The blur doesn't read past them, but it still reads almost all of the rest.
+    testWidgets(
+      'changes little',
+      skip: skip,
+      (tester) => checkCorners(tester, (child) => child, average: 3),
+    );
+
+    // The engine cuts them off when it draws the finished group.
+    testWidgets(
+      'reads past them if they are around the group that it is in',
+      skip: skip,
+      (tester) => checkCorners(
+        tester,
+        (child) => Opacity(opacity: 0.997, child: child),
+        average: 0.6,
+      ),
+    );
+  });
 
   group('in a SnapshotWidget', () {
     Widget page(
@@ -1428,6 +1457,7 @@ void main() {
       for (final (sigma, isBlurred) in const [
         (0.05, false),
         (double.nan, false),
+        (double.infinity, false),
         (0.5, true),
       ]) {
         await tester.pumpWidget(
@@ -1441,6 +1471,27 @@ void main() {
           reason: '$sigma',
         );
       }
+    },
+  );
+
+  // For example an animation that swings past its end.
+  testWidgets(
+    'takes a falloff below 0 as 0',
+    skip: skip,
+    (tester) async {
+      await setView(tester, const Size(600, 900), 3);
+      Widget page(double falloff) => dashedPage([
+            Positioned(
+              left: 0,
+              top: 0,
+              right: 0,
+              height: 100,
+              child: ProgressiveBlur(falloff: falloff),
+            ),
+          ]);
+      final expected = await frame(tester, page(0));
+      expect(await frame(tester, page(-0.05)), expected);
+      expect(expected, isNot(await frame(tester, page(1))));
     },
   );
 

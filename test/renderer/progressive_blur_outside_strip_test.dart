@@ -25,8 +25,8 @@ class _Checkerboard extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-/// The engine runs every blur pass over the whole layer that the strip is in. A
-/// strip that has no layer of its own can have plenty of page around it, where
+/// The engine runs every blur pass but the last one over the whole layer that the strip is
+/// in. A strip that has no layer of its own can have plenty of page around it, where
 /// nothing of the blur is ever shown. The passes must leave it alone instead of
 /// blurring it at full strength.
 ///

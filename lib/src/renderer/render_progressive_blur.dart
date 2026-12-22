@@ -13,9 +13,9 @@ import '../engine/rendering/liquid_glass_render_object.dart'
 import '../engine/shader_image_filter.dart';
 import 'progressive_blur_geometry.dart';
 
-// Everything in this file needs a compiled shader, which only `flutter test
-// --enable-impeller` provides. The numbers are in progressive_blur_geometry.dart, so that
-// they can be tested everywhere.
+// Everything in this file needs shader filters, which only Impeller runs. So tests only get
+// here with `flutter test --enable-impeller`. The numbers are in
+// progressive_blur_geometry.dart, so that they can be tested everywhere.
 //
 // coverage:ignore-start
 
@@ -34,7 +34,8 @@ class RawProgressiveBlur extends LeafRenderObjectWidget {
   });
 
   /// How many [shaders] a strip needs: one for each of the four passes, and one that only
-  /// copies.
+  /// copies. They can't share one, because a filter only takes the uniforms of its shader
+  /// when it is added to a scene.
   static const int shaderCount = 5;
 
   /// Instances of `shaders/progressive_blur.frag` that belong to this strip alone.
@@ -49,8 +50,8 @@ class RawProgressiveBlur extends LeafRenderObjectWidget {
   /// The edge that the blur is strongest at.
   final ProgressiveBlurDirection direction;
 
-  /// How many pixels an image of the strip has for a logical one, as long as nobody
-  /// knows better.
+  /// How many pixels there are for a logical one. This is only for an image whose layers
+  /// don't belong to a view, such as that of a [SnapshotWidget].
   final double devicePixelRatio;
 
   /// Lets several strips share one copy of the backdrop.
@@ -105,7 +106,7 @@ class RenderProgressiveBlur extends RenderBox {
         _backdropKey = backdropKey;
 
   /// Whether a strip may get a small layer of its own, see [progressiveBlurWorkArea].
-  /// Tests and benchmarks turn it off to compare.
+  /// Tests turn it off to compare.
   static bool debugOwnLayer = true;
 
   List<ui.FragmentShader> _shaders;
@@ -216,8 +217,8 @@ typedef _Placement = ({
 /// What the layers around a strip say about where it is drawn. The places are in device
 /// pixels, or in the pixels of the image that is made of a part of the page.
 typedef _Surroundings = ({
-  /// From the coordinates that the strip was painted in to these pixels.
-  Matrix4 toPx,
+  /// From the logical pixels of the strip to these pixels.
+  Matrix4 transform,
 
   /// The whole view.
   Rect? view,
@@ -227,13 +228,13 @@ typedef _Surroundings = ({
 
   /// The same without rounding. What is in a clip often ends where the clip does. Between
   /// two pixels, what is around it shows through there.
-  Rect inside,
+  Rect exact,
 
   /// The clips with rounded corners.
   List<RoundedClip> corners,
 
   /// What the clips around the next [ImageFilterLayer] leave of the view, if there is one.
-  Rect? outside,
+  Rect? visibleAroundFilter,
 
   /// Whether the strip goes to the screen. Everything else is an image that is made of a
   /// part of the page, such as the one that a [SnapshotWidget] shows.
@@ -316,32 +317,35 @@ class _ProgressiveBlurLayer extends ContainerLayer {
       layers.add(layer);
     }
 
-    // The outermost layer of a view scales to device pixels. The one of an image doesn't.
+    // The outermost layer of a view scales to device pixels. That of a [SnapshotWidget]
+    // doesn't.
     final ratio = _strip._devicePixelRatio;
-    final toPx = layers.lastOrNull is TransformLayer
+    final transform = layers.lastOrNull is TransformLayer
         ? Matrix4.identity()
         : Matrix4.diagonal3Values(ratio, ratio, 1);
     Rect? view;
-    Rect? outside;
+    Rect? visibleAroundFilter;
     var visible = Rect.largest;
-    var inside = Rect.largest;
+    var exact = Rect.largest;
     final corners = <RoundedClip>[];
     for (var i = layers.length - 1; i >= 0; i--) {
       final layer = layers[i];
-      layer.applyTransform(i > 0 ? layers[i - 1] : this, toPx);
+      layer.applyTransform(i > 0 ? layers[i - 1] : this, transform);
       if (i == layers.length - 1) {
         if (_strip.owner?.rootNode case RenderView(:final size)) {
           // An image of a page ends where the page does, like a frame.
-          view = _snapped(MatrixUtils.transformRect(toPx, Offset.zero & size));
-          visible = inside = view;
+          view = _snapped(
+            MatrixUtils.transformRect(transform, Offset.zero & size),
+          );
+          visible = exact = view;
         }
       }
-      if (layer is ImageFilterLayer) outside = visible;
+      if (layer is ImageFilterLayer) visibleAroundFilter = visible;
       // The corners of a clip around a group don't cut into what is in the group.
       if (_isGroup(layer)) corners.clear();
       if (layer.describeClipBounds() case final bounds? when bounds.isFinite) {
-        final clip = MatrixUtils.transformRect(toPx, bounds);
-        inside = inside.intersect(clip);
+        final clip = MatrixUtils.transformRect(transform, bounds);
+        exact = exact.intersect(clip);
         visible = visible.intersect(
           layer is ClipRectLayer && layer.clipBehavior == Clip.hardEdge
               ? wholePixels(clip)
@@ -371,12 +375,12 @@ class _ProgressiveBlurLayer extends ContainerLayer {
       }
     }
     return (
-      toPx: toPx,
+      transform: transform..translateByDouble(_offset.dx, _offset.dy, 0, 1),
       view: view,
       visible: _snapped(visible),
-      inside: _snapped(inside),
+      exact: _snapped(exact),
       corners: corners,
-      outside: outside,
+      visibleAroundFilter: visibleAroundFilter,
       isFrame: isFrame,
       isOnPage: isFrame && isOnPage,
     );
@@ -420,57 +424,62 @@ class _ProgressiveBlurLayer extends ContainerLayer {
         _ => false,
       };
 
+  /// What the render objects around the strip know about the group that it is in: how large
+  /// it may be, and what that leaves of [around]. Returns null if nothing can be seen of it.
+  ({Rect? group, Rect visible, Rect exact})? _lookAtGroup(
+    _Surroundings around,
+  ) {
+    // A [Transform] with a filter quality has the engine scale the finished image of what
+    // is in it. In there, that transform doesn't count, and its layer doesn't tell it.
+    final scaled = around.visibleAroundFilter == null
+        ? null
+        : findEnclosingImageFilterTransform(_strip);
+    // Render objects only know where everything is laid out. This is from there to pixels.
+    final layoutToPx = Matrix4.zero();
+    if (layoutToPx.copyInverse(_strip.getTransformTo(scaled?.child)) == 0) {
+      return null;
+    }
+    layoutToPx.setFrom(around.transform.multiplied(layoutToPx));
+
+    Rect? group;
+    var visible = around.visible;
+    var exact = around.exact;
+    if ((scaled, around.visibleAroundFilter)
+        case (final scaled?, final clip?)) {
+      // The engine only makes as much of the image as is visible in the end. But it also
+      // cuts the layer of a backdrop filter where the clips around the image would be if it
+      // was not scaled.
+      final toPage = layoutToPx.clone();
+      scaled.applyPaintTransform(scaled.child!, toPage);
+      if (toPage.determinant() == 0) return null;
+      final local = MatrixUtils.inverseTransformRect(toPage, clip);
+      visible = visible.intersect(
+        _snapped(MatrixUtils.transformRect(layoutToPx, local)),
+      );
+    }
+    if (findEnclosingBackdropPassRect(_strip) case final rect?) {
+      // There may be nothing more around it.
+      final all = _snapped(MatrixUtils.transformRect(layoutToPx, rect));
+      group = touchedPixels(all);
+      visible = visible.intersect(all);
+      exact = exact.intersect(all);
+    }
+    return (group: group, visible: visible, exact: exact);
+  }
+
   /// Works out where the strip is now. Returns null if there is nothing to blur.
   _Placement? _place() {
     final around = _lookAround();
-    final transform = around.toPx
-      ..translateByDouble(_offset.dx, _offset.dy, 0, 1);
-    final m = transform.storage;
+    final m = around.transform.storage;
     final sigma =
         _strip._maxSigma * math.sqrt((m[0] * m[5] - m[1] * m[4]).abs());
-    if (sigma.isNaN || sigma <= progressiveBlurMinSigma) return null;
-    final direction = _onScreen(_strip._direction, m);
+    if (!sigma.isFinite || sigma <= progressiveBlurMinSigma) return null;
 
-    final strip = _snapped(
-      MatrixUtils.transformRect(transform, Offset.zero & _strip.size),
-    );
-    var visible = around.visible;
-    var inside = around.inside;
-    Rect? group;
-    if (!around.isOnPage) {
-      // A [Transform] with a filter quality has the engine scale the finished image of what
-      // is in it. In there, that transform doesn't count, and its layer doesn't tell it.
-      final scaled = around.outside == null
-          ? null
-          : findEnclosingImageFilterTransform(_strip);
-      // The render objects around the strip know how large a group is. But they only know
-      // where everything is laid out. This is from there to pixels.
-      final toPx = Matrix4.zero();
-      if (toPx.copyInverse(_strip.getTransformTo(scaled?.child)) == 0) {
-        return null;
-      }
-      toPx.setFrom(transform.multiplied(toPx));
-
-      if ((scaled, around.outside) case (final scaled?, final outside?)) {
-        // The engine only makes as much of the image as is visible in the end. But it also
-        // cuts the layer of a backdrop filter where the clips around the image would be if
-        // it was not scaled.
-        final toPage = toPx.clone();
-        scaled.applyPaintTransform(scaled.child!, toPage);
-        if (toPage.determinant() == 0) return null;
-        final local = MatrixUtils.inverseTransformRect(toPage, outside);
-        visible = visible.intersect(
-          _snapped(MatrixUtils.transformRect(toPx, local)),
-        );
-      }
-      if (findEnclosingBackdropPassRect(_strip) case final rect?) {
-        // There may be nothing more around it.
-        final all = _snapped(MatrixUtils.transformRect(toPx, rect));
-        group = touchedPixels(all);
-        visible = visible.intersect(all);
-        inside = inside.intersect(all);
-      }
-    }
+    final limits = around.isOnPage
+        ? (group: null, visible: around.visible, exact: around.exact)
+        : _lookAtGroup(around);
+    if (limits == null) return null;
+    final (:group, :visible, :exact) = limits;
 
     // A layer of its own is an upright rectangle on whole pixels, which the strip has to
     // line up with. So its ancestors may move and scale it, and nothing else.
@@ -487,28 +496,33 @@ class _ProgressiveBlurLayer extends ContainerLayer {
         : allowOwn
             ? null
             : group ?? (around.isFrame ? around.view : null);
+
+    final direction = _onScreen(_strip._direction, m);
+    final strip = _snapped(
+      MatrixUtils.transformRect(around.transform, Offset.zero & _strip.size),
+    );
+    final whole = wholePixels(strip);
+    // The taps may read nothing past a clip, and nothing past the edges of the strip,
+    // apart from the sharp one.
+    final readable = coveredPixels(exact).intersect(
+      progressiveBlurSlice(whole, 0, double.infinity, direction),
+    );
     final (:rect, :isOwn, :split) = progressiveBlurWorkArea(
       strip: strip,
       visible: visible,
+      readable: readable,
       page: page,
       sigma: sigma,
       falloff: _strip._falloff,
       direction: direction,
       allowOwn: allowOwn,
     );
-
-    // The taps may read nothing past a clip, and nothing past the edges of the strip,
-    // apart from the sharp one.
-    final whole = wholePixels(strip);
-    var box = coveredPixels(inside).intersect(
-      progressiveBlurSlice(whole, 0, double.infinity, direction),
-    );
-    if (!rect.isEmpty) box = box.intersect(rect);
-    final corners = mergeRoundedClips(inside, around.corners, direction);
+    final corners = mergeRoundedClips(exact, around.corners, direction);
     _Input inputIn(Rect layer) => (
           size: layer.size,
           strip: strip.shift(-layer.topLeft),
-          box: box.shift(-layer.topLeft),
+          box: (layer.isEmpty ? readable : readable.intersect(layer))
+              .shift(-layer.topLeft),
           corners: corners.relativeTo(layer.topLeft),
         );
 
@@ -563,8 +577,9 @@ class _ProgressiveBlurLayer extends ContainerLayer {
         : ProgressiveBlurDirection.bottomToTop;
   }
 
-  /// [rect] in steps of 1/256 of a pixel, so that a strip that has moved by whole pixels
-  /// is placed in exactly the same way as before.
+  /// [rect] in steps of 1/256 of a pixel. So the calculations here don't add tiny
+  /// differences, and a strip that moves by whole pixels keeps its layers if it is in a
+  /// group.
   static Rect _snapped(Rect rect) {
     double snap(double v) => (v * 256).roundToDouble() / 256;
     return Rect.fromLTRB(

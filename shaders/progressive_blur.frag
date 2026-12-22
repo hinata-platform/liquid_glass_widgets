@@ -19,9 +19,14 @@
 // knots n pixels apart. A grid of every n-th pixel lets the frequencies 1/n, 2/n, ... show
 // through, and those are the ones that this B-spline removes.
 //
-// All positions are in pixels of the layer that the passes read, see
-// progressiveBlurWorkArea() in lib/src/renderer/progressive_blur_geometry.dart, which has
-// a sketch of it.
+// WHY THE STRONG PART IS SQUEEZED. Where the blur is strong, a line across the gradient
+// looks almost like the next one. So only every fourth of these lines is there between the
+// first pass and the last one, one right next to the other. No pixel is left out for that:
+// the first pass still reads all of them, and its B-spline removes everything that would
+// show through between the lines. The last pass interpolates.
+//
+// All positions are in pixels of the layer that the passes read. There is a sketch of it in
+// lib/src/renderer/progressive_blur_geometry.dart.
 
 #include <flutter/runtime_effect.glsl>
 #include "gles_compat.glsl"
@@ -34,11 +39,11 @@ uniform float uPass;         // 5      0 to 3, see above
 uniform vec2 uLayerSizePx;   // 6,7    the size that the layer should have
 uniform vec2 uStripOriginPx; // 8,9    top left of the strip
 uniform vec2 uStripSizePx;   // 10,11  size of the strip
-uniform float uSplitPx;      // 12     two passes along the gradient up to here, from
-                             //        the strong edge. Past that, the radius is so
-                             //        small that one is enough. 0 for one pass.
-uniform float uStoredPx;     // 13     how far away from its place the first pass
-                             //        stores the lines past the split, see main()
+uniform float uSplitPx;      // 12     how long the strong part is that is squeezed,
+                             //        from the strong edge. Past that, the radius is so
+                             //        small that one pass along the gradient is enough.
+uniform float uSqueezedPx;   // 13     how many squeezed lines this pass writes, from the
+                             //        strong end of uBoxPx
 uniform float uTapPx;        // 14     pixels a tap reads: 2 with linear filtering,
                              //        else 1
 uniform vec4 uWorkPx;        // 15..18 the pixels that this pass has to blur (l,t,r,b)
@@ -58,10 +63,15 @@ out vec4 fragColor;
 // How far a gaussian reads, in sigma.
 const float kReach = 3.0;
 
+// How many lines of the strong part one squeezed line stands for.
+const float kSqueeze = 4.0;
+
 // Along the gradient, the second pass reads every 12th pixel. The B-spline of the first
-// one is quadratic, so its sigma is half of that.
+// one is quadratic, so its variance is three times that of a box of 12 pixels, which is
+// 36. Interpolating between the squeezed lines blurs a tiny bit as well, by 2.75 on
+// average.
 const float kAlongStride = 12.0;
-const float kAlongVariance = 36.0;
+const float kAlongVariance = 38.75;
 
 // Most taps to either side of a pixel in one pass.
 const int kMaxTaps = 192;
@@ -139,27 +149,32 @@ vec4 readBoth(vec2 at, vec2 line, vec2 axis) {
 void main() {
   bool vertical = uDirection < 1.5;
   bool fromEnd = (uDirection > 0.5 && uDirection < 1.5) || uDirection > 2.5;
+  float towardsSharp = fromEnd ? -1.0 : 1.0;
   vec2 backdrop = uSize - vec2(2.0 * uPadPx);
 
   // An image of a part of the page can have a pixel ratio of its own. Then the layer
   // comes out smaller or larger than it should be. Everything below still counts in the
   // pixels that Dart works with. Along the gradient, the layer can also be cut, see
-  // below, so what counts is its size across it.
+  // below, so what counts is its size across it. The engine puts layers on whole pixels,
+  // which can add up to two of them. Nothing is squeezed in such an image, because the
+  // lines that are left would be too far apart.
   vec2 has = vertical ? backdrop : backdrop.yx;
   vec2 wants = vertical ? uLayerSizePx : uLayerSizePx.yx;
   float scale = has.x / max(wants.x, 1.0);
+  float split = 0.0;
+  float squeezed = 0.0;
   if (abs(has.x - wants.x) < 2.5 || has.y > scale * wants.y + 2.0) {
     scale = 1.0;
+    split = uSplitPx;
+    squeezed = uSqueezedPx;
   }
   backdrop /= scale;
 
   // The layer is also smaller if something cuts it that Dart doesn't know of, such as
-  // the edge of that image. Then it is the side past the sharp edge that is missing,
+  // the edge of that image. This takes it that the side past the sharp edge is missing,
   // because that is the only one that reaches out of the strip.
   vec2 missing = max(uLayerSizePx - backdrop, 0.0) * (vertical ? vec2(0.0, 1.0) : vec2(1.0, 0.0));
-  bool isCut = max(missing.x, missing.y) > 1.5 / scale;
-  float split = isCut ? 0.0 : uSplitPx;
-  vec2 begin = isCut && fromEnd ? missing : vec2(0.0);
+  vec2 begin = fromEnd && max(missing.x, missing.y) > 1.5 / scale ? missing : vec2(0.0);
 
   // A clip can begin between two pixels. The engine then draws the layer from the pixel
   // that it begins in, but FlutterFragCoord() is off by the rest. This leaves a tiny bit
@@ -187,73 +202,120 @@ void main() {
   // main() has a single exit: early returns next to texture samplers can break
   // shader compilation on Windows (see flutter/flutter#190809).
   if (fragPx.x > uWorkPx.x && fragPx.y > uWorkPx.y && fragPx.x < uWorkPx.z && fragPx.y < uWorkPx.w) {
-    float depth = vertical ? uStripSizePx.y : uStripSizePx.x;
-    float along = vertical ? fragPx.y - uStripOriginPx.y : fragPx.x - uStripOriginPx.x;
-    along = fromEnd ? depth - along : along;  // from the strong edge
-
-    // The line of pixels that this pass reads, and where this pixel is on it. The
-    // pixel itself can lie outside the limits, in the anti-aliased fringe of a clip.
-    // Then it gets the colour of the closest one inside.
     bool alongPass = uPass < 1.5;
-    bool isColumn = alongPass == vertical;
-    vec2 line = uvOrigin + (isColumn ? vec2(inside.x, 0.0) : vec2(0.0, inside.y)) * uvScale;
-    vec2 axis = isColumn ? vec2(0.0, uvScale.y) : vec2(uvScale.x, 0.0);
-    vec2 layer = isColumn ? vec2(begin.y, begin.y + backdrop.y) : vec2(begin.x, begin.x + backdrop.x);
-    vec2 limits = lineLimits(isColumn, isColumn ? fragPx.x : fragPx.y, layer);
-    float towardsSharp = alongPass && fromEnd ? -1.0 : 1.0;
-    float place = isColumn ? fragPx.y : fragPx.x;
+    bool isFirst = uPass < 0.5 || (uPass > 1.5 && uPass < 2.5);  // of its axis
+    bool isLast = uPass > 2.5;
 
-    // The second pass along the gradient also needs the little blur of lines past
-    // the split, where the first pass does a whole blur, which is smaller. So these
-    // lines are stored a second time, next to the strip, past its sharp edge.
-    // Nothing is ever shown there.
-    bool isStored = uPass < 0.5 && split > 0.0 && along > depth + 1.0;
-    place -= isStored ? towardsSharp * uStoredPx : 0.0;
-    float at = clamp(place, limits.x + edge, limits.y - edge);
-    if (isStored || at != place) {
-      color = texture(uTexture, line + axis * at);
+    // Where this pixel is along the gradient, and how far that is from the strong end of
+    // what may be read. A squeezed line stands for one that is four times as far away.
+    vec2 ends = vertical ? uBoxPx.yw : uBoxPx.xz;
+    float start = fromEnd ? ends.y : ends.x;
+    float place = vertical ? fragPx.y : fragPx.x;
+    float away = towardsSharp * (place - start);
+    bool isSqueezed = away < squeezed;
+    place = isSqueezed ? start + towardsSharp * kSqueeze * away : place;
+
+    // How strong the blur is there.
+    float depth = vertical ? uStripSizePx.y : uStripSizePx.x;
+    float along = place - (vertical ? uStripOriginPx.y : uStripOriginPx.x);
+    along = fromEnd ? depth - along : along;  // from the strong edge
+    bool isStrong = along < split;
+    float sigma = uMaxSigma * pow(max(1.0 - clamp(along / depth, 0.0, 1.0), 1e-5), uFalloff);
+
+    // The last pass finds the strong part between two squeezed lines. Linear filtering
+    // interpolates, or `share` says how much of the second one to take.
+    vec2 from = inside;
+    float share = 0.0;
+    if (isLast && isStrong) {
+      float line = max(away / kSqueeze, 0.5);
+      if (uTapPx < 1.5) {
+        share = fract(line - 0.5);
+        line -= share;
+      }
+      from = vertical ? vec2(inside.x, start + towardsSharp * line) : vec2(start + towardsSharp * line, inside.y);
     }
 
-    // Both axes work the same way: a first pass that blurs a little, and a second one
-    // that reads every n-th pixel. Where the blur is weak, the first pass does it all,
-    // and the second one copies.
-    bool isFirst = uPass < 0.5 || (uPass > 1.5 && uPass < 2.5);
-    float sigma = uMaxSigma * pow(max(1.0 - clamp(along / depth, 0.0, 1.0), 1e-5), uFalloff);
+    // The line of pixels that this pass reads.
+    bool isColumn = alongPass == vertical;
+    vec2 line = uvOrigin + (isColumn ? vec2(from.x, 0.0) : vec2(0.0, from.y)) * uvScale;
+    vec2 next = line + towardsSharp * (vertical ? vec2(0.0, uvScale.y) : vec2(uvScale.x, 0.0));
+    vec2 axis = isColumn ? vec2(0.0, uvScale.y) : vec2(uvScale.x, 0.0);
+    vec2 layer = isColumn ? vec2(begin.y, begin.y + backdrop.y) : vec2(begin.x, begin.x + backdrop.x);
+    float side = vertical ? fragPx.x : fragPx.y;
+    vec2 limits = lineLimits(isColumn, alongPass ? side : place, layer);
+
+    // And where this pixel is on it. The pixel itself can lie outside the limits, in the
+    // anti-aliased fringe of a clip. Then it gets the colour of the closest one inside.
+    float own = alongPass ? place : side;
+    float at = clamp(own, limits.x + edge, limits.y - edge);
+    if ((isLast && isStrong) || (!isSqueezed && at != own)) {
+      color = texture(uTexture, line + axis * at);
+      if (share > 0.0) {
+        color = mix(color, texture(uTexture, next + axis * at), share);
+      }
+    }
+
+    // Across the gradient, a third of the sigma is small enough for the stride. Below a
+    // sigma of 7.5, that is less than three pixels, and one pass is enough.
+    float stride = alongPass ? kAlongStride : floor(sigma / 3.0 + 0.5);
     float weights = 1.0;
 
-    // Across the gradient, a stride of a third of the sigma is small enough. For a large
-    // sigma it is even smaller, so that both passes take about as many taps. Below a sigma
-    // of 7.5, one pass is enough.
-    float stride = alongPass ? kAlongStride : floor(min(sigma / 3.0, 2.45 * sqrt(sigma)) + 0.5);
-    bool isSplit = alongPass ? split > 0.0 && (isStored || along <= split) : stride > 2.5;
-
-    if (isFirst && isSplit && alongPass) {
-      // Every pixel, with the weights of a quadratic B-spline whose knots are 12
-      // pixels apart.
-      color *= 0.0625;
+    if (!isSqueezed && !isLast && along < split - 1.0) {
+      // Nothing reads these lines. The one before the weak part is there because not every
+      // driver places a tap exactly, and linear filtering then blends in a bit of it.
+    } else if (alongPass && isFirst && isSqueezed) {
+      // Every pixel, with the weights of a quadratic B-spline whose knots are 12 pixels
+      // apart. A squeezed line stands for a place between two pixels.
+      color = vec4(0.0);
       if (uTapPx > 1.5) {
         // As below, a tap reads two pixels.
 #define TAP(offset, weight) \
-  color += weight * readBoth(mirrored(at + vec2(-offset, offset), limits, edge), line, axis);
-        TAP(1.4928910, 0.1221065)
-        TAP(3.4816754, 0.1105324)
-        TAP(5.4645161, 0.0896991)
-        TAP(7.4524887, 0.0639468)
-        TAP(9.4413793, 0.0419560)
-        TAP(11.4235294, 0.0245949)
-        TAP(13.3902439, 0.0118634)
-        TAP(15.3076923, 0.0037616)
-        TAP(17.0000000, 0.0002894)
+  color += weight * readBoth(mirrored(own + vec2(-offset, offset), limits, edge), line, axis);
+        TAP(0.9953162, 0.1235532)
+        TAP(2.9848101, 0.1142940)
+        TAP(4.9697885, 0.0957755)
+        TAP(6.9546392, 0.0701678)
+        TAP(8.9446154, 0.0470197)
+        TAP(10.9289340, 0.0285012)
+        TAP(12.9009901, 0.0146123)
+        TAP(14.8378378, 0.0053530)
+        TAP(16.6000000, 0.0007234)
 #undef TAP
       } else {
-        for (int i = 1; i <= 17; i++) {
-          float knots = float(i) / kAlongStride;
+        for (int i = 0; i < 18; i++) {
+          float offset = float(i) + 0.5;
+          float knots = offset / kAlongStride;
           float weight = knots < 0.5 ? 0.75 - knots * knots : 0.5 * (1.5 - knots) * (1.5 - knots);
-          vec2 places = mirrored(at + float(i) * vec2(-1.0, 1.0), limits, edge);
+          vec2 places = mirrored(own + vec2(-offset, offset), limits, edge);
           color += weight / kAlongStride * readBoth(places, line, axis);
         }
       }
-    } else if (isFirst && isSplit) {
+    } else if (!isFirst && (alongPass ? isSqueezed : stride > 2.5)) {
+      // Every n-th pixel, with the weights of the gaussian that is still missing. The
+      // variances of both passes add up to the one of the whole blur.
+      float variance = sigma * sigma - (alongPass ? kAlongVariance : (stride * stride - 1.0) / 6.0);
+      float taps = min(ceil(kReach * sqrt(variance) / stride), float(kMaxTaps));
+      float ratio = exp(-0.5 * stride * stride / variance);
+      float ratioStep = ratio * ratio;
+      float weight = 1.0;
+      for (int i = 1; i <= kMaxTaps; i++) {
+        if (float(i) > taps) {
+          break;
+        }
+        weight *= ratio;
+        ratio *= ratioStep;
+        vec2 offsets = float(i) * vec2(-stride, stride);
+        // The strong end is a mirror for the squeezed lines, too. The other end is not,
+        // because the first pass went on past it.
+        vec2 places = alongPass ? start + towardsSharp * abs(away + offsets / kSqueeze) : mirrored(at + offsets, limits, edge);
+        vec4 both = readBoth(places, line, axis);
+        if (share > 0.0) {
+          both = mix(both, readBoth(places, next, axis), share);
+        }
+        color += weight * both;
+        weights += 2.0 * weight;
+      }
+    } else if (isFirst && !alongPass && stride > 2.5) {
       // Every pixel, with the weights of a linear B-spline, which is a triangle.
       float taps = ceil((stride - 1.0) / uTapPx);
       for (int i = 1; i <= kMaxTaps; i++) {
@@ -268,30 +330,6 @@ void main() {
         color += weight * readBoth(mirrored(at + vec2(-offset, offset), limits, edge), line, axis);
         weights += 2.0 * weight;
       }
-    } else if (isSplit) {
-      // Every n-th pixel, with the weights of the gaussian that is still missing. The
-      // variances of both passes add up to the one of the whole blur.
-      float variance = sigma * sigma - (alongPass ? kAlongVariance : (stride * stride - 1.0) / 6.0);
-      float taps = min(ceil(kReach * sqrt(variance) / stride), float(kMaxTaps));
-      float ratio = exp(-0.5 * stride * stride / variance);
-      float ratioStep = ratio * ratio;
-      float weight = 1.0;
-      for (int i = 1; i <= kMaxTaps; i++) {
-        if (float(i) > taps) {
-          break;
-        }
-        weight *= ratio;
-        ratio *= ratioStep;
-        vec2 places = mirrored(at + float(i) * vec2(-stride, stride), limits, edge);
-        if (alongPass) {
-          vec2 depths = places - (vertical ? uStripOriginPx.y : uStripOriginPx.x);
-          depths = fromEnd ? vec2(depth) - depths : depths;
-          vec2 isPastSplit = vec2(1.0) - step(depths, vec2(split));
-          places += isPastSplit * towardsSharp * uStoredPx;
-        }
-        color += weight * readBoth(places, line, axis);
-        weights += 2.0 * weight;
-      }
     } else if (isFirst && sigma > 0.25) {
       // Every pixel, with the weights of the whole gaussian. A tap sits between two
       // pixels, where linear filtering weighs them the way the gaussian does. Below
@@ -303,7 +341,8 @@ void main() {
       // as much on mobile GPUs.
       //
       // A blur that is so strong that the taps don't reach far enough spreads them. It
-      // only comes to that where there is no room for a second pass.
+      // only comes to that in a strip that is too short to be squeezed, or in an image
+      // with a pixel ratio of its own.
       float spread = max(kReach * sigma / (uTapPx * float(kMaxTaps)), 1.0);
       float taps = min(ceil(kReach * sigma / uTapPx), float(kMaxTaps));
       float ratio = exp(-0.5 * spread * spread / (sigma * sigma));

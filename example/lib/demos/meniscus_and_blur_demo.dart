@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-/// Meniscus Rim Darkening & 24-Tap Progressive Blur showcase.
+/// Meniscus Rim Darkening & Progressive Blur showcase.
 ///
 /// Demonstrates [LiquidGlassSettings.edgeAbsorption] across every interactive
 /// component that uses [AnimatedGlassIndicator]:
@@ -468,10 +468,10 @@ class _MeniscusAndBlurDemoPageState extends State<MeniscusAndBlurDemoPage> {
               const SizedBox(height: 28),
 
               // ── 8. Progressive Blur ──────────────────────────────────────
-              _sectionHeader('24-TAP PROGRESSIVE BLUR (IIR OPTIMISED)'),
+              _sectionHeader('PROGRESSIVE BLUR'),
               const SizedBox(height: 4),
               Text(
-                '50% bandwidth reduction · Zero banding · No transcendental exp() in loop',
+                'Exact gaussian · Full resolution · Zero banding',
                 style: TextStyle(
                     fontSize: 12, color: labelColor.withValues(alpha: 0.5)),
               ),
@@ -651,7 +651,7 @@ class _MeniscusAndBlurDemoPageState extends State<MeniscusAndBlurDemoPage> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'kHalf 48 → 24 · IIR Multiply Recurrence',
+                  'Strong at one edge, sharp at the other',
                   style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,

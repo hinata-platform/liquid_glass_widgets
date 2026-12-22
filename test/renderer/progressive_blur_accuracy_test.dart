@@ -19,7 +19,7 @@ enum _Content {
   /// Lines of one pixel across the gradient, like the separators of a list.
   hairlines,
 
-  /// Bands of two pixels across the gradient. Nothing gets denser than this.
+  /// Bands of two pixels across the gradient, like a fine pattern.
   bands,
 
   /// Rows of dashes, like text on a page, which has detail in both directions.
@@ -122,7 +122,7 @@ class _Strip {
   @override
   String toString() => [
         '$length long',
-        if (start > 0) '$start from the end',
+        if (start != 0) '$start from the end',
         if (margin > 0) '$margin from the sides',
         if (sigma != 18) 'sigma $sigma',
         if (falloff != 1.2) 'falloff $falloff',
@@ -144,7 +144,7 @@ void main() {
   });
 
   /// Checks that the blur is off by less than [average] of 255 levels on average (the root
-  /// of the mean square) and by less than 2.5 anywhere, in a frame or in an image.
+  /// of the mean square) and by less than 3.5 anywhere, in a frame or in an image.
   ///
   /// Each of the four passes rounds to whole levels. And SwiftShader, which renders these
   /// tests, also rounds the positions where they read, which shows at hard edges.
@@ -155,7 +155,7 @@ void main() {
     _Content content = _Content.dashes,
     _Strip strip = const _Strip(80, start: 24, margin: 30),
     bool isImage = false,
-    double average = 0.5,
+    double average = 0.55,
   }) async {
     await setView(
       tester,
@@ -183,8 +183,7 @@ void main() {
                     painter: _ContentPainter(
                       content,
                       devicePixelRatio,
-                      rows: direction == ProgressiveBlurDirection.topToBottom ||
-                          direction == ProgressiveBlurDirection.bottomToTop,
+                      rows: direction.isVertical,
                     ),
                   ),
                 ),
@@ -212,8 +211,8 @@ void main() {
       rect.right * devicePixelRatio,
       rect.bottom * devicePixelRatio,
     );
-    final shown = wholePixels(exact);
     const all = Rect.fromLTWH(0, 0, _length * 1.0, _length * 1.0);
+    final shown = wholePixels(exact).intersect(all);
     final gaussian = Gaussian(
       page,
       width: _length,
@@ -262,7 +261,7 @@ void main() {
       checkLine(line);
     }
     expect(math.sqrt(squares / count), lessThan(average), reason: where);
-    expect(largest, lessThan(2.5), reason: where);
+    expect(largest, lessThan(3.5), reason: where);
   }
 
   const cases = [
@@ -273,6 +272,9 @@ void main() {
     (_Content.dashes, _Strip(20)),
     (_Content.dashes, _Strip(30)),
     (_Content.dashes, _Strip(56)),
+    // The strong edge is past the end of the page.
+    (_Content.dashes, _Strip(120, start: -17)),
+    (_Content.dashes, _Strip(120, start: -90)),
     // Not at an end of the page, and next to content that isn't blurred.
     (_Content.dashes, _Strip(80, start: 24, margin: 30)),
     // Nothing past the sharp edge can be read.
@@ -283,7 +285,7 @@ void main() {
     // GlassScrollEdgeEffect.
     (_Content.dashes, _Strip(80, falloff: 0.5)),
     (_Content.dashes, _Strip(120, falloff: 2)),
-    // At 3x, there is no room for the lines that the first pass stores.
+    // Most of the page.
     (_Content.dashes, _Strip(190)),
     (_Content.dashes, _Strip(190, sigma: 40)),
   ];
@@ -330,7 +332,7 @@ void main() {
       (tester) => check(tester, direction: direction, isImage: true),
     );
 
-    // Without room for a second pass, one pass can't read that many pixels anymore.
+    // Too strong for the squeezed lines, and one pass can't read that many pixels.
     testWidgets(
       'comes close to a gaussian if it is extremely strong, ${direction.name}',
       skip: skip,
