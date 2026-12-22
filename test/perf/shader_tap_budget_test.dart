@@ -323,19 +323,32 @@ void main() {
       expect(bilinear, contains('clamp(uv, halfTexel'));
     });
 
-    test('progressive_blur stops at 3*sigma with taps never wider than 2 px',
-        () {
-      expect(progBlur, contains('const float kMaxStride = 2.0;'));
-      expect(progBlur, contains('float reach = 3.0 * sigma;'));
+    test('progressive_blur splits both axes and stops at 3*sigma', () {
+      expect(progBlur, contains('const float kReach = 3.0;'));
+      expect(progBlur, contains('const float kAlongStride = 12.0;'));
       expect(
         progBlur,
-        contains('clamp(reach / 24.0, 1.0, kMaxStride);'),
+        contains('floor(min(sigma / 3.0, 2.45 * sqrt(sigma)) + 0.5)'),
       );
-      expect(
-        progBlur,
-        contains('float taps = min(ceil(reach / stride), float(kMaxTaps));'),
-      );
-      expect(progBlur, contains('if (float(i) > taps) {'));
+      // Every loop has a break of its own, except for the 17 whole pixels of a
+      // B-spline that is read without linear filtering.
+      expect('i <= kMaxTaps'.allMatches(progBlur).length, 3);
+      expect('if (float(i) > taps) {'.allMatches(progBlur).length, 3);
+
+      // What a pixel at the strong edge reads in the four passes, for the default
+      // sigma of 18 on a 3x screen. One pass per axis would read 326 pixels, two per
+      // tap.
+      const sigma = 18 * 3.0;
+      final n = (math.min(sigma / 3, 2.45 * math.sqrt(sigma)) + 0.5).floor();
+      int taps(double variance, num stride) =>
+          1 + 2 * (3 * math.sqrt(variance) / stride).ceil();
+      final reads = [
+        1 + 2 * 'TAP('.allMatches(progBlur).skip(1).length,
+        taps(sigma * sigma - 36, 12),
+        1 + 2 * ((n - 1) / 2).ceil(),
+        taps(sigma * sigma - (n * n - 1) / 6, n),
+      ];
+      expect(reads, [19, 29, 19, 19]);
     });
   });
 

@@ -150,7 +150,13 @@ export 'widgets/overlays/glass_popover.dart';
 export 'widgets/overlays/glass_tip.dart';
 // Widgets - Effects
 export 'widgets/effects/glass_materialize.dart';
-export 'widgets/effects/progressive_blur.dart' hide RenderProgressiveBlur;
+export 'widgets/effects/progressive_blur.dart'
+    hide
+        RenderProgressiveBlur,
+        progressiveBlurCornerLame,
+        progressiveBlurLayer,
+        progressiveBlurPasses,
+        progressiveBlurUniforms;
 // Widgets - Surfaces
 export 'widgets/surfaces/glass_app_bar.dart';
 export 'widgets/surfaces/glass_bar_item.dart';

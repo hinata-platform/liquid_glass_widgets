@@ -38,36 +38,57 @@ BackdropFilter(
 
 Because the shader *is* the backdrop filter, the engine binds the captured
 backdrop to the shader's `sampler2D`, and it reads reliably on every backend.
-`shaders/progressive_blur.frag` then samples that backdrop with a gaussian whose
+`shaders/progressive_blur.frag` then blurs that backdrop with a gaussian whose
 sigma follows the gradient.
 
-### Separable, two-pass gaussian
+### An exact gaussian in up to four passes
 
-A single-pass disk blur is `O(σ²)` work per fragment and either streaks (too few
-taps) or turns to noise (importance sampling). Instead the shader is **one axis**
-of a separable gaussian, run twice — horizontal then vertical — via
-`ui.ImageFilter.compose`:
+A gaussian reads three sigma to each side. At the default `maxSigma` of 18 on a 3x
+screen that is a square of 325 × 325 pixels, so nobody computes it in one go. The
+shader is **one axis** of the blur, and it runs several times, composed into one
+filter with `ui.ImageFilter.compose`:
 
 ```
-inner = ImageFilter.shader(horizontalPass)
-outer = ImageFilter.shader(verticalPass)
-filter = ImageFilter.compose(outer: outer, inner: inner)
+pass 0   along the gradient   blurs a little          19 pixels
+pass 1   along the gradient   reads every 12th pixel  29 pixels
+pass 2   across it            blurs a little          19 pixels
+pass 3   across it            reads every n-th pixel  19 pixels
 ```
 
-That is `O(σ)` per pass and produces a clean 2-D gaussian in one backdrop
-capture + one draw, so the dissolve is band-free.
+- **Along the gradient first.** Across the gradient the radius stays the same, so
+  everything that the last two passes read was blurred with the radius of the pixel
+  they compute. The other way around, they would mix lines with different radii.
+- **Two passes per axis.** Once the picture is a little blurred, the second pass can
+  skip pixels. The little blur is a B-spline whose knots are as far apart as the
+  pixels that the second pass reads. It removes exactly those frequencies that such a
+  grid would let show through, so nothing shimmers when the content scrolls. Where
+  the radius is small, one pass per axis is enough.
+
+The result is the gaussian itself at full resolution. Tests compare it with one that
+is computed from every pixel in double precision: it is off by half a level of 255 on
+average.
+
+### A small layer of its own
+
+The engine runs every pass over the whole layer that the backdrop belongs to, usually
+the screen. For a strip of 140 points that is a lot of work for nothing. So the strip
+first copies what is under it, and a bit past its sharp edge, into a small layer of
+its own, and the four passes run in there. Everything in the shader is counted from
+the corner of that layer, so it doesn't matter where the strip is on the screen, in a
+sheet, or in an image that is made of a part of the page.
+
+`_StripLayer` in `progressive_blur.dart` puts these layers together while the frame is
+composited. Only then is it known where a route transition, a scroll or a dragged
+sheet has moved the strip.
 
 ### Gradient normalisation
 
-The bound texture is the **whole backdrop** (the screen), not the bar's own
-rectangle, so `uSize` is the screen size. To make the gradient run across the
-*bar* rather than the whole screen, the widget passes its own device-pixel
-rectangle (`uRegionOriginPx` / `uRegionSizePx`) into the shader and normalises
-the gradient over that. On Flutter 3.44/3.45 the GLES backend captured the
-backdrop y-flipped, which the shader corrects under `LGR_GLES_FLIP_SAMPLE_Y`
-(see `shaders/gles_compat.glsl`). Flutter 3.46+ stores render-to-texture content
-top-down on every backend, so the correction is compiled out there — applying it
-anyway is what caused #201.
+The widget passes its own device-pixel rectangle (`uRegionOriginPx` /
+`uRegionSizePx`) into the shader, which normalises the gradient over that. On Flutter
+3.44/3.45 the GLES backend captured the backdrop y-flipped, which the shader corrects
+under `LGR_GLES_FLIP_SAMPLE_Y` (see `shaders/gles_compat.glsl`). Flutter 3.46+ stores
+render-to-texture content top-down on every backend, so the correction is compiled out
+there — applying it anyway is what caused #201.
 
 ## Usage
 

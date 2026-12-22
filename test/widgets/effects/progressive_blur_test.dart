@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:liquid_glass_widgets/widgets/effects/progressive_blur.dart';
 
 /// Tests for [ProgressiveBlur].
 ///
@@ -13,11 +13,11 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 /// no `BackdropFilter` widget in the tree. These tests therefore assert the
 /// backend-independent contract and count backdrop layers, not widgets:
 /// passthrough at `maxSigma <= 0`, a backdrop filter when blurring (the shader
-/// path draws a strong strip in two parts, so it can be two), no glass
+/// path gives the strip a layer of its own, so it can be two), no glass
 /// ancestor required, and an idempotent, non-throwing [preload].
 ///
-/// The shader path's arithmetic is reachable through [progressiveBlurUniforms],
-/// which is where the region rectangle is decided — see the group at the
+/// The shader path's arithmetic is reachable through [progressiveBlurLayer],
+/// [progressiveBlurPasses] and [progressiveBlurUniforms] — see the groups at the
 /// bottom.
 void main() {
   /// How many backdrop filters the frame composites, whichever path drew them.
@@ -41,9 +41,9 @@ void main() {
 
     expect(find.byType(ProgressiveBlur), findsOneWidget);
     // Either the shader filter or the uniform fallback — both draw through
-    // backdrop filters inside a ClipRect.
+    // backdrop filters inside a clip.
     expect(backdropFilters(tester), greaterThanOrEqualTo(1));
-    expect(find.byType(ClipRect), findsWidgets);
+    expect(tester.layers.whereType<ClipRectLayer>(), isNotEmpty);
   });
 
   testWidgets('maxSigma <= 0 is a passthrough (no backdrop filter)',
@@ -139,119 +139,239 @@ void main() {
     ]);
   });
 
-  group('progressiveBlurUniforms', () {
-    // The uniforms, by float index: 2 sigma, 3 falloff, 4 direction, 5 axis,
-    // 6/7 region origin, 8/9 region size. This list starts at float 2, so
-    // subtract 2 from each.
-    List<double> uniforms({
-      Offset origin = Offset.zero,
-      Size size = const Size(100, 40),
-      double devicePixelRatio = 1,
-      double maxSigma = 12,
-      double falloff = 1,
+  group('progressiveBlurLayer', () {
+    const page = Rect.fromLTWH(0, 0, 1200, 2400);
+    const strip = Rect.fromLTWH(0, 600, 1200, 300);
+
+    ({Rect rect, bool isOwn, double split}) layer({
+      Rect strip = strip,
+      Rect visible = page,
+      Rect? page = page,
+      double sigma = 54,
+      double falloff = 1.2,
       ProgressiveBlurDirection direction = ProgressiveBlurDirection.topToBottom,
-      double axis = 0,
+      bool allowOwn = true,
     }) =>
-        progressiveBlurUniforms(
-          origin: origin,
-          size: size,
-          devicePixelRatio: devicePixelRatio,
-          maxSigma: maxSigma,
+        progressiveBlurLayer(
+          strip: strip,
+          visible: visible,
+          page: page,
+          sigma: sigma,
           falloff: falloff,
           direction: direction,
-          axis: axis,
+          allowOwn: allowOwn,
         );
 
-    test('carries the region origin through, in device pixels', () {
+    test('is the strip and some room past its sharp edge', () {
+      for (final direction in ProgressiveBlurDirection.values) {
+        final vertical = direction == ProgressiveBlurDirection.topToBottom ||
+            direction == ProgressiveBlurDirection.bottomToTop;
+        final strip = vertical
+            ? const Rect.fromLTWH(0, 600, 1200, 300)
+            : const Rect.fromLTWH(600, 0, 300, 1200);
+        final (:rect, :isOwn, :split) =
+            layer(strip: strip, direction: direction);
+        expect(isOwn, isTrue);
+        // Up to a sigma of 14, which is where one pass is enough.
+        expect(split, inInclusiveRange(200, 205));
+        final room = switch (direction) {
+          ProgressiveBlurDirection.topToBottom => rect.bottom - strip.bottom,
+          ProgressiveBlurDirection.bottomToTop => strip.top - rect.top,
+          ProgressiveBlurDirection.leftToRight => rect.right - strip.right,
+          ProgressiveBlurDirection.rightToLeft => strip.left - rect.left,
+        };
+        expect(room, inInclusiveRange(54, 62));
+        expect(
+          vertical ? rect.height : rect.width,
+          300 + room,
+          reason: 'the strong edge is where that of the strip is',
+        );
+        expect(
+          vertical ? rect.width : rect.height,
+          1200,
+          reason: 'the sides are where those of the strip are',
+        );
+      }
+    });
+
+    test('lies on whole pixels and covers what is drawn of the strip', () {
+      final (:rect, :isOwn, split: _) = layer(
+        strip: const Rect.fromLTRB(20.4, 600.6, 1100.5, 900.3),
+      );
+      expect(isOwn, isTrue);
+      expect((rect.left, rect.top, rect.right), (20, 601, 1101));
+      expect(rect.bottom, rect.bottom.roundToDouble());
+    });
+
+    test('ends where the page or a clip ends', () {
+      final (:rect, :isOwn, split: _) = layer(
+        strip: const Rect.fromLTWH(-100, -50, 700, 300),
+        visible: const Rect.fromLTRB(0, 0, 400.2, 2400),
+      );
+      expect(isOwn, isTrue);
+      expect((rect.left, rect.top, rect.right), (0, 0, 401));
+    });
+
+    test('is not split without room for the lines that the first pass stores',
+        () {
+      expect(layer(visible: const Rect.fromLTRB(0, 0, 1200, 980)).split,
+          isPositive);
+      expect(layer(visible: const Rect.fromLTRB(0, 0, 1200, 940)).split, 0);
+      expect(
+        layer(
+          visible: const Rect.fromLTRB(0, 560, 1200, 2400),
+          direction: ProgressiveBlurDirection.bottomToTop,
+        ).split,
+        0,
+      );
+    });
+
+    test('is not split where the blur is weak', () {
+      expect(layer(sigma: 28).split, 0);
+      expect(layer(sigma: 29).split, isPositive);
+    });
+
+    test('has room for a strip that is shorter than the blur reaches', () {
+      // The strong edge reads three sigma, which is 162 pixels.
+      final (:rect, isOwn: _, :split) =
+          layer(strip: const Rect.fromLTWH(0, 600, 1200, 20));
+      expect(split, isPositive);
+      expect(rect.bottom, greaterThanOrEqualTo(600 + 162 + 12));
+    });
+
+    test('is not worth it for a strip that covers most of the page', () {
+      final large = layer(strip: const Rect.fromLTWH(0, 0, 1200, 1300));
+      expect(large.isOwn, isFalse);
+      expect(large.rect, page);
+      // Nothing says how large an image of the page is.
+      final (:rect, :isOwn, split: _) = layer(
+        strip: const Rect.fromLTWH(0, 0, 1200, 1300),
+        visible: Rect.largest,
+        page: null,
+      );
+      expect(isOwn, isTrue);
+      expect((rect.left, rect.top, rect.right), (0, 0, 1200));
+    });
+
+    test('is the page for a strip that cannot have one', () {
+      final plain = layer(allowOwn: false);
+      expect(plain.isOwn, isFalse);
+      expect(plain.rect, page);
+      expect(plain.split, isPositive);
+      final unknown = layer(allowOwn: false, page: null);
+      expect(unknown.rect, Rect.zero);
+      expect(unknown.split, 0);
+    });
+  });
+
+  test('progressiveBlurPasses leaves out what a weak blur does not need', () {
+    expect(progressiveBlurPasses(sigma: 54, split: 200), [0, 1, 2, 3]);
+    expect(progressiveBlurPasses(sigma: 54, split: 0), [0, 2, 3]);
+    expect(progressiveBlurPasses(sigma: 7.5, split: 0), [0, 2, 3]);
+    expect(progressiveBlurPasses(sigma: 7.4, split: 0), [0, 2]);
+  });
+
+  group('progressiveBlurUniforms', () {
+    // The uniforms, by float index: 2 sigma, 3 falloff, 4 direction, 5 pass,
+    // 6/7 layer size, 8/9 region origin, 10/11 region size, 12 split, 13 how far
+    // away lines are stored, 14 pixels per tap, 15-18 what the pass blurs, 19-22
+    // what it may read, 23-34 the rounded clip. This list starts at float 2, so
+    // subtract 2 from each.
+    List<double> uniforms({
+      Rect strip = const Rect.fromLTWH(0, 0, 1200, 300),
+      double split = 200,
+      ProgressiveBlurDirection direction = ProgressiveBlurDirection.topToBottom,
+      int pass = 0,
+      bool linear = true,
+      Rect? box,
+    }) =>
+        progressiveBlurUniforms(
+          pass: pass,
+          strip: strip,
+          layer: const Size(1200, 360),
+          sigma: 54,
+          falloff: 1.2,
+          direction: direction,
+          split: split,
+          linear: linear,
+          box: box,
+        );
+
+    test('carries the place and the size of the strip through', () {
       // The regression: the origin used to be hard-coded to (0, 0), so the
       // gradient was normalised over the wrong rectangle anywhere but the
       // top-left of the backdrop layer.
-      final u = uniforms(origin: const Offset(24, 180), devicePixelRatio: 3);
-      expect(u[4], 72); // float 6 — origin x
-      expect(u[5], 540); // float 7 — origin y
+      final u = uniforms(strip: const Rect.fromLTWH(24, 60, 900, 290));
+      expect(u.sublist(4, 6), [1200, 360]); // floats 6, 7 — the layer
+      expect(u.sublist(6, 10), [24, 60, 900, 290]); // floats 8 to 11
     });
 
-    test('a top-left blur still reports a zero origin', () {
-      final u = uniforms(devicePixelRatio: 3);
-      expect(u[4], 0);
-      expect(u[5], 0);
-    });
-
-    test('region size is the widget size in device pixels', () {
-      final u = uniforms(size: const Size(200, 50), devicePixelRatio: 2);
-      expect(u[6], 400); // float 8 — region width
-      expect(u[7], 100); // float 9 — region height
-    });
-
-    test('sigma scales with the device pixel ratio, falloff does not', () {
-      final u = uniforms(maxSigma: 10, falloff: 2.5, devicePixelRatio: 3);
-      expect(u[0], 30); // float 2 — sigma
-      expect(u[1], 2.5); // float 3 — falloff
-    });
-
-    test('direction and axis are passed as declared', () {
+    test('passes sigma, falloff, direction and pass as declared', () {
       final u = uniforms(
         direction: ProgressiveBlurDirection.values.last,
-        axis: 1,
+        pass: 3,
       );
-      expect(u[2], (ProgressiveBlurDirection.values.length - 1).toDouble());
-      expect(u[3], 1);
+      expect(u.sublist(0, 4), [54, 1.2, 3, 3]);
     });
 
-    test('emits all 24 uniforms the program declares (indices 2..25)', () {
+    test('says how many pixels a tap reads', () {
+      expect(uniforms()[12], 2);
+      expect(uniforms(linear: false)[12], 1);
+    });
+
+    test('every pass blurs what the next one reads', () {
+      Rect work(int pass, ProgressiveBlurDirection direction) {
+        final u = uniforms(
+          pass: pass,
+          direction: direction,
+          strip: direction == ProgressiveBlurDirection.topToBottom
+              ? const Rect.fromLTWH(0, 0, 1200, 300)
+              : const Rect.fromLTWH(0, 60, 1200, 300),
+        );
+        return Rect.fromLTRB(u[13], u[14], u[15], u[16]);
+      }
+
+      // The first one also stores lines past the sharp edge. The second one only
+      // has to do with the part up to the split.
+      const down = ProgressiveBlurDirection.topToBottom;
+      expect(work(0, down).top, -1);
+      expect(work(0, down).bottom, inInclusiveRange(350, 360));
+      expect(work(1, down), const Rect.fromLTRB(-1, -1, 1201, 200));
+      expect(work(2, down), const Rect.fromLTRB(-1, -1, 1201, 301));
+      expect(work(3, down), work(2, down));
+      const up = ProgressiveBlurDirection.bottomToTop;
+      expect(work(0, up).top, inInclusiveRange(0, 10));
+      expect(work(0, up).bottom, 361);
+      expect(work(1, up), const Rect.fromLTRB(-1, 160, 1201, 361));
+      expect(work(2, up), const Rect.fromLTRB(-1, 59, 1201, 361));
+    });
+
+    test('emits all 33 uniforms the program declares (indices 2..34)', () {
       final u = uniforms();
-      expect(u.length, 24);
-      // Default clip bounds are unbounded [0, 0, 32768, 32768] and square.
-      expect(u.sublist(8, 12), [0, 0, 32768, 32768]);
-      expect(u.sublist(12, 16), [0, 0, 32768, 32768]);
-      expect(u.sublist(16, 20), [0, 0, 0, 0]);
-      expect(u.sublist(20, 24), [2, 2, 2, 2]);
-    });
-
-    test('encodes circular RRect and squircle RSuperellipse corner uniforms',
-        () {
-      const bounds = Rect.fromLTRB(8, 280, 392, 792);
-      const radii = BorderRadius.vertical(top: Radius.circular(38));
-
-      final rrect = progressiveBlurUniforms(
-        origin: const Offset(8, 280),
-        size: const Size(384, 54),
-        devicePixelRatio: 2,
-        maxSigma: 18,
-        falloff: 2,
-        direction: ProgressiveBlurDirection.topToBottom,
-        axis: 0,
-        clipBounds: bounds,
-        cornerRect: bounds,
-        cornerRadii: radii,
-        isSuperellipse: false,
+      expect(u.length, 33);
+      // By default, all of the layer may be read, and the clip is square.
+      expect(u.sublist(17, 21), [0, 0, 1200, 360]);
+      expect(u.sublist(25, 29), [0, 0, 0, 0]);
+      expect(u.sublist(29, 33), [2, 2, 2, 2]);
+      expect(
+        uniforms(box: const Rect.fromLTRB(2, 3, 4, 5)).sublist(17, 21),
+        [2, 3, 4, 5],
       );
-      expect(rrect.sublist(8, 12), [16, 560, 784, 1584]);
-      expect(rrect.sublist(16, 20), [76, 76, 0, 0]);
-      expect(rrect.sublist(20, 24), [2, 2, 2, 2]);
-
-      final squircle = progressiveBlurUniforms(
-        origin: const Offset(8, 280),
-        size: const Size(384, 54),
-        devicePixelRatio: 2,
-        maxSigma: 18,
-        falloff: 2,
-        direction: ProgressiveBlurDirection.topToBottom,
-        axis: 0,
-        clipBounds: bounds,
-        cornerRect: bounds,
-        cornerRadii: radii,
-        isSuperellipse: true,
-      );
-      // Matches sdfSquircle: zone = r * 1.528, n ≈ 3.2572 when unclamped.
-      expect(squircle[16], closeTo(76 * 1.528, 1e-3));
-      expect(squircle[17], closeTo(76 * 1.528, 1e-3));
-      expect(squircle[18], 0);
-      expect(squircle[19], 0);
-      expect(squircle[20], closeTo(3.2572, 1e-3));
-      expect(squircle[21], closeTo(3.2572, 1e-3));
-      expect(squircle[22], 2);
-      expect(squircle[23], 2);
     });
+  });
+
+  test('encodes circular RRect and squircle RSuperellipse corners', () {
+    (double, double) lame(double radius, {required bool isSuperellipse}) =>
+        progressiveBlurCornerLame(
+          radiusPx: radius,
+          halfShortPx: 384,
+          isSuperellipse: isSuperellipse,
+        );
+    expect(lame(76, isSuperellipse: false), (76, 2));
+    // Matches sdfSquircle: zone = r * 1.528, n ≈ 3.2572 when unclamped.
+    final (zone, exponent) = lame(76, isSuperellipse: true);
+    expect(zone, closeTo(76 * 1.528, 1e-3));
+    expect(exponent, closeTo(3.2572, 1e-3));
+    expect(lame(0, isSuperellipse: true), (0, 2));
   });
 }

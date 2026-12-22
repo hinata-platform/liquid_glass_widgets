@@ -406,7 +406,7 @@ Configured via `LiquidGlassSettings(platformViewMode: PlatformViewGlassMode.pass
 | Luminance-weighted iOS 27 `frost` | ✅ `premium` | ❌ Capped to `standard` |
 | Chromatic dispersion & SDF metaball blend | ✅ `premium` | ❌ Capped to `standard` |
 | `GlassBackdropGroup` shared backdrop reads | ✅ `premium` | ❌ N/A |
-| `ProgressiveBlur` shader | ✅ Custom two-pass blur | ⬇️ Graceful single-pass / fallback |
+| `ProgressiveBlur` shader | ✅ Exact graduated gaussian | ⬇️ Uniform blur fallback |
 | Lightweight shader (`lightweight_glass.frag`) | ✅ `standard` | ✅ `standard` |
 | `BackdropFilter` fallback (`GlassQuality.minimal`) | ✅ `minimal` | ✅ `minimal` |
 | `GlassSurfaceStyle.solid` (zero shader) | ✅ All modes | ✅ All modes |

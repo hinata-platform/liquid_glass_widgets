@@ -72,7 +72,7 @@ enum GlassScrollEdgeStyle {
 /// crisper structural edge.
 ///
 /// **[GlassScrollEdgeStyle.blur]** (opt-in GPU enhancement):
-/// Uses [ProgressiveBlur] to apply a hardware-accelerated 2-pass Gaussian blur
+/// Uses [ProgressiveBlur] to apply a hardware-accelerated Gaussian blur
 /// directly over live scrolling content. The content remains visible underneath
 /// the bar while high frequencies melt away, protecting navigation buttons and
 /// titles.

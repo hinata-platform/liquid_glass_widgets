@@ -71,7 +71,7 @@
 ## Why `liquid_glass_widgets`?
 
 - **Calibrated to live iOS 27 & iOS 26 (`GlassStyle.ios27` / `ios26`).** Snell's-law optical refraction, dark quadratic luminance curves, lifted magnifying lenses, `13 pt` SDF-filleted popover pointers, scroll-under hairline bars, and teardrop spring physics tuned pixel-by-pixel against live iOS 27.0 Simulator captures.
-- **Real GPU SDF geometry & optical primitives.** Merge neighbouring controls with `LiquidGlassBlendGroup` metaballs, carve live refracting cutouts and scroll-merging bridges with `AdaptiveGlass.cutout`, and frost scroll edges at half-resolution with `ProgressiveBlur`.
+- **Real GPU SDF geometry & optical primitives.** Merge neighbouring controls with `LiquidGlassBlendGroup` metaballs, carve live refracting cutouts and scroll-merging bridges with `AdaptiveGlass.cutout`, and frost scroll edges with an exact graduated gaussian in `ProgressiveBlur`.
 - **65+ drop-in Cupertino widgets, zero boilerplate.** Shaders compile lazily on first mount and upgrade in place with zero subtree remounts. Drop widgets straight into any `CupertinoApp` or `MaterialApp`.
 - **120 Hz ProMotion & `67 KB` Metal shaders.** Measured on physical iPhone 16 Pro at **~2.0 ms** raster (`0` missed frames) on `GlassScaffold` chrome and **2.5–2.7 ms** on hoisted scrolling glass lists — while resting switches, sliders, and segmented controls mount **0 active shaders**.
 - **True 6-platform support & real Flutter compositing.** Full Impeller `premium` glass on iOS, Android, and macOS; lightweight `standard` shader on Web (CanvasKit/Wasm), Windows, and Linux; shader-free `minimal` and opaque `GlassSurfaceStyle.solid` cards — and glass works cleanly inside `Opacity`, `ShaderMask`, and over `PlatformView`s.
@@ -184,7 +184,7 @@ Every major iOS 26 / 27 component maps 1:1 to its native Apple equivalent:
 | [`GlassSwitch`](#lifted-controls-and-solid-lists), `GlassSlider`, `GlassSegmentedControl` | `UISwitch`, `UISlider`, `UISegmentedControl` | Interactive controls whose thumbs and pills lift into magnifying crystal lenses |
 | [`GlassGroupedSection`](#lifted-controls-and-solid-lists), `SliverGlassGroupedSection`, `GlassSwipeActions` | `List(.insetGrouped)`, `.swipeActions()` | Shader-free `solid` or glass grouped lists with transparent iOS 27 swipe actions |
 | [`GlassTabBar`](#floating-tab-bar) (`.bottom`, `.searchable`, `.minimizable`) | `UITabBar`, `TabView` | Floating lens tab bar with search morph, scroll-to-minimize, and `bottomAccessory` |
-| [`GlassNavigationShell`](#pinned-navigation-and-bars), `GlassAppBar.pinned`, `GlassToolbar` | `UINavigationBar`, `UIToolbar`, `NavigationStack` | Pinned chrome across pushes, scroll-under hairline blur, back history, half-res `ProgressiveBlur` |
+| [`GlassNavigationShell`](#pinned-navigation-and-bars), `GlassAppBar.pinned`, `GlassToolbar` | `UINavigationBar`, `UIToolbar`, `NavigationStack` | Pinned chrome across pushes, scroll-under hairline blur, back history, `ProgressiveBlur` |
 | [`GlassMenu`](#menus-palettes-and-date-picker), `GlassPullDownButton`, `GlassContextMenu` | `UIMenu`, `UIContextMenuInteraction` | Teardrop-morphed menus with submenus, glide selection, inline palettes, and row lift |
 | [`GlassDatePicker`](#menus-palettes-and-date-picker), `GlassEditMenu`, `GlassTextMagnifier` | `UIDatePicker`, `UIEditMenuInteraction`, `UITextLoupe` | Compact/graphical/wheel pickers, 44 pt liquid edit pill, and 1.25× selection loupe |
 | [`GlassModalSheet`](#sheets-popovers-tipkit-and-dialogs), `GlassPopover`, `GlassTip`, `GlassDialog` | `UISheetPresentationController`, `UIPopover`, `TipKit`, `UIAlertController` | Droplet-morphed multi-detent sheets, 13 pt arrowed popovers, non-blocking TipKit tips, and 320 pt alerts |
@@ -345,7 +345,7 @@ GlassScaffold(
 <img src="docs/assets/readme/section_navigation.webp" width="860" alt="Three iOS 27 screens: Apple Mail Inbox with GlassNavigationShell pinned back, Select, overflow, and floating bottom search and compose chrome, Wanderlust Maple Garden Ryokan dark detail page with concentric Reserve bar, and Wanderlust adaptive Light Mode Concierge chat">
 </div>
 
-Pair `GlassNavigationShell` with `GlassAppBar.pinned` so back buttons and actions stay pinned and gel-morph across pushes, collapse lower-priority items into an overflow menu via `GlassBarItem.visibilityPriority`, bind `GlassAppBar(scrollController:)` for frame-0 iOS 27 scroll-under blur & 1-physical-pixel hairlines, and soften edges with half-resolution `ProgressiveBlur`.
+Pair `GlassNavigationShell` with `GlassAppBar.pinned` so back buttons and actions stay pinned and gel-morph across pushes, collapse lower-priority items into an overflow menu via `GlassBarItem.visibilityPriority`, bind `GlassAppBar(scrollController:)` for frame-0 iOS 27 scroll-under blur & 1-physical-pixel hairlines, and soften edges with `ProgressiveBlur`.
 
 ```dart
 GlassNavigationShell(
@@ -517,7 +517,7 @@ Measured on physical **iPhone 16 Pro** (`iOS 27`, 120 Hz ProMotion, Flutter prof
 | `GlassScaffold` chrome over scrolling feed | **2.03 ms** | **1.95 ms** | **0** *(120 Hz)* | 2-read hoisted backdrop group |
 | Hoisted scrolling glass card list | **2.69 ms** | **2.54 ms** | **0** *(120 Hz)* | `-83.8%` raster vs unhoisted |
 | Resting `GlassSwitch` / `GlassSlider` / `GlassSegmentedControl` | **0 shaders** | **0 shaders** | **0** | Lens layer mounts only while touched |
-| Compiled Metal geometry shader (`v1.30+`) | **67 KB** | **67 KB** | — | `33.5×` smaller; half-res & off-strip-skipping `ProgressiveBlur` (`v1.32+`) + auto-scaled morph mattes |
+| Compiled Metal geometry shader (`v1.30+`) | **67 KB** | **67 KB** | — | `33.5×` smaller; exact `ProgressiveBlur` in a strip-sized layer + auto-scaled morph mattes |
 
 - **Automatic 90 / 120 / 144 Hz scaling:** Animating morph mattes scale inversely above `60 Hz` before settling to crisp native DPR at rest, and `GlassAdaptiveScope` (`adaptiveQuality: true`, optional `adaptToDisplayRefreshRate: true`) normalizes frame windows automatically.
 

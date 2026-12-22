@@ -5,7 +5,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
-import '../../src/engine/internal/transform_tracking_repaint_boundary_mixin.dart';
 import '../../src/engine/rendering/liquid_glass_render_object.dart'
     show
         LiquidGlassRenderObject,
@@ -36,6 +35,8 @@ enum ProgressiveBlurDirection {
   /// The `uDirection` uniform value the shader expects (0 top, 1 bottom, 2 left,
   /// 3 right = where the blur is strongest).
   double get _uniform => index.toDouble();
+
+  bool get _isVertical => this == topToBottom || this == bottomToTop;
 }
 
 /// A *progressive* (graduated) backdrop blur — the Signal / iOS-26 header look:
@@ -47,7 +48,7 @@ enum ProgressiveBlurDirection {
 /// provide (glass surfaces apply a *uniform* blur). It is self-contained — it
 /// needs no [LiquidGlassLayer] or glass ancestor — so it can back any bar.
 ///
-/// ## How it works — a single GPU pass that samples the backdrop
+/// ## How it works — a separable gaussian that samples the backdrop
 ///
 /// The naive "blur then fade with a ShaderMask" recipe does NOT work: a
 /// [BackdropFilter]'s captured backdrop is not included in an ancestor
@@ -55,11 +56,12 @@ enum ProgressiveBlurDirection {
 /// no blur at all. Instead this uses [ui.ImageFilter.shader]: a fragment shader
 /// runs as the [ui.ImageFilter] of a [BackdropFilter], so the engine binds the
 /// captured backdrop to the shader's sampler — sampling it reliably on every
-/// backend. `shaders/progressive_blur.frag` reads that backdrop with an
-/// importance-sampled gaussian whose sigma follows the gradient (normalised over
-/// the widget's own device-pixel rectangle, since the bound texture is the whole
-/// screen), giving a smooth, band-free dissolve in one backdrop capture + one
-/// draw.
+/// backend. `shaders/progressive_blur.frag` blurs that backdrop with a gaussian
+/// whose sigma follows the gradient, normalised over the widget's own
+/// device-pixel rectangle. It runs up to four times, twice along the gradient
+/// and then twice across it, composed into one image filter. The result is the
+/// exact gaussian at full resolution, so it neither ripples nor shimmers when
+/// the content moves.
 ///
 /// Drive [maxSigma] from a scroll offset to fade the blur in/out (0 → sharp).
 ///
@@ -102,16 +104,10 @@ class ProgressiveBlur extends StatefulWidget {
   /// copy on Impeller.
   final BackdropKey? backdropKey;
 
-  /// Whether strong blur is computed at half resolution. Tests and benchmarks
-  /// turn it off to compare against the full-resolution blur.
+  /// Whether a strip may get a small layer of its own, see
+  /// [progressiveBlurLayer]. Tests and benchmarks turn it off to compare.
   @visibleForTesting
-  static bool debugHalfResolution = true;
-
-  /// Whether a strip at full resolution reads every texel as well, as the
-  /// half-resolution part always does. Tests turn this on, together with
-  /// [debugHalfResolution] off, for a reference that is the exact gaussian.
-  @visibleForTesting
-  static bool debugEveryTexel = false;
+  static bool debugOwnLayer = true;
 
   // ── Shader program: compiled once, process-wide ───────────────────────────
   static ui.FragmentProgram? _program;
@@ -177,20 +173,15 @@ class ProgressiveBlur extends StatefulWidget {
 }
 
 class _ProgressiveBlurState extends State<ProgressiveBlur> {
-  // Two instances of the same program: one blurs along X, the other along Y.
-  ui.FragmentShader? _hShader;
-  ui.FragmentShader? _vShader;
-  // Three instances of the half-resolution program: both axes for the strong
-  // part of the strip and one for its sharp end, see
-  // [_RenderProgressiveBlur.paint].
-  ui.FragmentShader? _edgeShader;
+  // An instance of the program for each pass, and one that only copies.
+  List<ui.FragmentShader>? _shaders;
 
   @override
   void initState() {
     super.initState();
     if (!ui.ImageFilter.isShaderFilterSupported) return;
     _makeShaders();
-    if (_hShader == null) {
+    if (_shaders == null) {
       // Not pre-compiled yet — load, then rebuild with the shaders.
       ProgressiveBlur.preload().then((_) {
         if (mounted && ProgressiveBlur._program != null) {
@@ -202,18 +193,18 @@ class _ProgressiveBlurState extends State<ProgressiveBlur> {
 
   void _makeShaders() {
     final p = ProgressiveBlur._program;
-    if (p != null && _hShader == null) {
-      _hShader = p.fragmentShader(); // coverage:ignore-line
-      _vShader = p.fragmentShader(); // coverage:ignore-line
-      _edgeShader = p.fragmentShader(); // coverage:ignore-line
+    if (p != null && _shaders == null) {
+      // coverage:ignore-start
+      _shaders = [
+        for (var i = 0; i <= _kCopy; i++) p.fragmentShader(),
+      ];
+      // coverage:ignore-end
     }
   }
 
   @override
   void dispose() {
-    _hShader?.dispose(); // coverage:ignore-line
-    _vShader?.dispose(); // coverage:ignore-line
-    _edgeShader?.dispose(); // coverage:ignore-line
+    _shaders?.forEach((shader) => shader.dispose()); // coverage:ignore-line
     super.dispose();
   }
 
@@ -221,13 +212,12 @@ class _ProgressiveBlurState extends State<ProgressiveBlur> {
   Widget build(BuildContext context) {
     if (widget.maxSigma <= 0) return const SizedBox.expand();
 
-    final h = _hShader;
-    final v = _vShader;
+    final shaders = _shaders;
     // Fallback — the shaders aren't ready yet, or the backend can't run shader
     // filters (Skia / web: isShaderFilterSupported == false). A single uniform
     // backdrop blur is a cheap stand-in; the translucent scrim above the bar
     // hides the harder bottom edge. Web/desktop have the headroom for it.
-    if (h == null || v == null || !ui.ImageFilter.isShaderFilterSupported) {
+    if (shaders == null || !ui.ImageFilter.isShaderFilterSupported) {
       return ClipRect(
         child: BackdropFilter(
           backdropGroupKey: widget.backdropKey,
@@ -242,56 +232,190 @@ class _ProgressiveBlurState extends State<ProgressiveBlur> {
       );
     }
 
-    // The bound texture (and thus uSize, float indices 0,1) is the WHOLE
-    // backdrop, not this widget — so the shader needs this widget's own
-    // device-pixel rectangle to normalise the gradient over. Both halves of
-    // that rectangle are resolved at PAINT time; see [_RenderProgressiveBlur].
+    // The shader needs this widget's own device-pixel rectangle to normalise
+    // the gradient over, and what it writes has to be clipped to that rectangle
+    // (#278). Both are only known at PAINT time; see [_RenderProgressiveBlur].
     //
-    // The ClipRect bounds what the filter WRITES — a backdrop filter otherwise
-    // reaches up to the nearest ancestor clip, and the shader clamps its
-    // gradient at the region's edges rather than stopping there, so an
-    // unclipped band frosted the whole backdrop width. Under a Cupertino pop
-    // that is the route being revealed, which is translated, not clipped
-    // (#278).
     // coverage:ignore-start
     // Requires a compiled FragmentProgram; the headless test VM never provides
     // one. The fallback path above is tested.
-    return ClipRect(
-      child: _ProgressiveBlurLayer(
-        hShader: h,
-        vShader: v,
-        edgeShader: _edgeShader,
-        maxSigma: widget.maxSigma,
-        falloff: widget.falloff,
-        direction: widget.direction,
-        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-        backdropKey: widget.backdropKey,
-        skipParentClip: true,
-        child: const SizedBox.expand(),
-      ),
+    return _ProgressiveBlurLayer(
+      shaders: shaders,
+      maxSigma: widget.maxSigma,
+      falloff: widget.falloff,
+      direction: widget.direction,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+      backdropKey: widget.backdropKey,
     );
     // coverage:ignore-end
   }
 }
 
-/// FP16-safe sentinel used for unbounded max clip coordinates in
-/// `progressive_blur.frag` (`min(uSize, boxMax)` clamps it to the pass size).
-const double _kUnboundedClipPx = 32768.0;
+/// The number of the shader instance that copies its input. The ones before it
+/// are for the four passes of the blur: twice along the gradient, and then twice
+/// across it.
+const int _kCopy = 4;
 
-/// Sigma, in device pixels, from which the blur is computed at half
-/// resolution. Below it text is still readable and would turn visibly softer.
-const double _kHalfResolutionSigmaPx = 4.0;
+/// How far a gaussian reads, in sigma. The shader has the same number.
+const double _kReach = 3;
 
-/// Variance, in device pixels squared, that averaging 2x2 pixels (1/4) and
-/// scaling back up bilinearly (2/3) add to the blur. The gaussian is narrowed
-/// by it, so both resolutions come out equally soft.
-const double _kHalfResolutionVariancePx = 0.92;
+/// The steps, in device pixels, that the second pass along the gradient takes.
+/// The shader has the same number.
+const double _kStridePx = 12;
+
+/// The sigma, in device pixels, from which on the blur along the gradient is
+/// split into two passes.
+const double _kSplitSigmaPx = 14;
+
+/// The sigma, in device pixels, from which on the blur across the gradient is
+/// split into two passes.
+const double _kSplitSigmaAcrossPx = 7.5;
+
+/// Inward margin (device px) on clip edges, so that anti-aliased boundary texels
+/// and bilinear filter taps never pull exterior backdrop colours (e.g. a modal
+/// barrier scrim or sheet drop shadow) inside.
+const double _kEdgeAaInsetPx = 1.5;
+
+/// The passes that a blur needs, in the order they run. Along the gradient, a
+/// second one is only needed if the blur is split at all.
+@visibleForTesting
+List<int> progressiveBlurPasses({
+  required double sigma,
+  required double split,
+}) =>
+    [0, if (split > 0) 1, 2, if (sigma >= _kSplitSigmaAcrossPx) 3];
+
+/// How far away from its place the first pass along the gradient stores the lines
+/// that it blurs a second way: just past the sharp edge of the strip, where nothing
+/// is ever shown.
+double _storedOffset(double length, double split) =>
+    (length - split).ceilToDouble() + 2;
+
+/// The furthest line, counted from the strong edge, that the passes along the
+/// gradient read.
+double _furthestLine({
+  required double sigma,
+  required double falloff,
+  required double length,
+  required double split,
+}) {
+  // That is what a pixel at one of the two ends reads, unless the blur stays strong
+  // until close to the sharp edge.
+  var line = math.max(
+    _kReach * sigma,
+    split > 0 ? split + _kReach * _kSplitSigmaPx : length,
+  );
+  if (falloff < 1) {
+    line = math.max(line, length + _kReach * sigma * (1 - falloff));
+  }
+  return line + (split > 0 ? _kStridePx : 2);
+}
+
+/// Where the passes of a strip run, all in device pixels of the page.
+///
+/// The engine runs every pass over the whole layer that the strip is in. On a phone,
+/// that is millions of pixels for a strip of a few hundred rows. So the strip gets a
+/// small layer of its own, which starts out as a copy of what is under it (`isOwn`).
+/// `rect` is where that layer is.
+///
+/// Up to `split`, counted from the strong edge, the blur along the gradient takes two
+/// passes. The first one also stores some lines past the sharp edge of the strip, so
+/// the layer reaches a bit further there. Where something cuts it short, one pass has
+/// to do, which reads more pixels for the same result.
+///
+/// [strip] is where the strip is, and [visible] what the clips around it leave of the
+/// page. [page] is the layer that the strip is painted into, or null if its size isn't
+/// known. Then `rect` is empty for a strip without a layer of its own.
+@visibleForTesting
+({Rect rect, bool isOwn, double split}) progressiveBlurLayer({
+  required Rect strip,
+  required Rect visible,
+  required Rect? page,
+  required double sigma,
+  required double falloff,
+  required ProgressiveBlurDirection direction,
+  bool allowOwn = true,
+}) {
+  final length = direction._isVertical ? strip.height : strip.width;
+  final split = sigma > 2 * _kSplitSigmaPx
+      ? length * math.max(0, 1 - math.pow(_kSplitSigmaPx / sigma, 1 / falloff))
+      : 0.0;
+
+  // The strip, and past its sharp edge what the passes need there.
+  Rect withRoom(double split) {
+    var lines = _furthestLine(
+      sigma: sigma,
+      falloff: falloff,
+      length: length,
+      split: split,
+    );
+    if (split > 0) {
+      lines += math.max(_storedOffset(length, split) + 2, 1.5 * _kStridePx);
+    }
+    final room = math.max(0, lines - length).ceilToDouble();
+    final shown = _wholePixels(strip);
+    return switch (direction) {
+      ProgressiveBlurDirection.topToBottom =>
+        Rect.fromLTRB(shown.left, shown.top, shown.right, shown.bottom + room),
+      ProgressiveBlurDirection.bottomToTop =>
+        Rect.fromLTRB(shown.left, shown.top - room, shown.right, shown.bottom),
+      ProgressiveBlurDirection.leftToRight =>
+        Rect.fromLTRB(shown.left, shown.top, shown.right + room, shown.bottom),
+      ProgressiveBlurDirection.rightToLeft =>
+        Rect.fromLTRB(shown.left - room, shown.top, shown.right, shown.bottom),
+    };
+  }
+
+  final whole = withRoom(split);
+  // Whether [limits] leave the side past the sharp edge alone.
+  bool hasRoom(Rect limits) => switch (direction) {
+        ProgressiveBlurDirection.topToBottom => limits.bottom >= whole.bottom,
+        ProgressiveBlurDirection.bottomToTop => limits.top <= whole.top,
+        ProgressiveBlurDirection.leftToRight => limits.right >= whole.right,
+        ProgressiveBlurDirection.rightToLeft => limits.left <= whole.left,
+      };
+
+  if (allowOwn) {
+    final limits = Rect.fromLTRB(
+      (visible.left + 0.01).floorToDouble(),
+      (visible.top + 0.01).floorToDouble(),
+      (visible.right - 0.01).ceilToDouble(),
+      (visible.bottom - 0.01).ceilToDouble(),
+    );
+    final fits = hasRoom(limits);
+    final rect = (fits ? whole : withRoom(0)).intersect(limits);
+    if (rect.isEmpty) {
+      // Nothing of the strip is visible, so any layer will do.
+      return (rect: whole, isOwn: true, split: split);
+    }
+    // A copy of most of the page would cost more than it saves.
+    if (page == null ||
+        rect.width * rect.height < 0.5 * page.width * page.height) {
+      return (rect: rect, isOwn: true, split: fits ? split : 0);
+    }
+  }
+  return (
+    rect: page ?? Rect.zero,
+    isOwn: false,
+    split: page != null && hasRoom(page) ? split : 0,
+  );
+}
+
+/// The pixels that a clip to [rect] leaves. The engine rounds clips without
+/// anti-aliasing the same way.
+Rect _wholePixels(Rect rect) => Rect.fromLTRB(
+      rect.left.roundToDouble(),
+      rect.top.roundToDouble(),
+      rect.right.roundToDouble(),
+      rect.bottom.roundToDouble(),
+    );
 
 /// Computes the Lamé corner `(zonePx, exponent)` used by
 /// `shaders/progressive_blur.frag` to bound separable blur taps inside a
 /// circular [RRect] (`isSuperellipse: false`) or Flutter's [RSuperellipse]
 /// (`isSuperellipse: true`, matching `sdfSquircle` in `shaders/sdf.glsl`).
-(double zonePx, double exponent) _progressiveBlurCornerLame({
+@visibleForTesting
+(double zonePx, double exponent) progressiveBlurCornerLame({
   required double radiusPx,
   required double halfShortPx,
   required bool isSuperellipse,
@@ -306,9 +430,14 @@ const double _kHalfResolutionVariancePx = 0.92;
   return (zone, n);
 }
 
-/// The 24 float uniforms describing the blur region and enclosing sampling clip,
-/// in the order `shaders/progressive_blur.frag` declares them (float indices
-/// 2–25).
+/// The 33 float uniforms for one pass of the blur, in the order
+/// `shaders/progressive_blur.frag` declares them (float indices 2–34).
+///
+/// Everything is in device pixels of the layer that the passes work on (see
+/// [progressiveBlurLayer]), which should be [layer] in size. The taps stay inside
+/// [box], and inside the rounded [cornerRect] with its corners in the order top
+/// left, top right, bottom right, bottom left. [linear] says whether a tap can read
+/// two pixels at once.
 ///
 /// Pure, and public to tests, because the defect this replaced was a hard-coded
 /// zero in the middle of a widget build — which no test could see: the shader
@@ -316,90 +445,87 @@ const double _kHalfResolutionVariancePx = 0.92;
 /// one. The arithmetic can at least be pinned.
 @visibleForTesting
 List<double> progressiveBlurUniforms({
-  required Offset origin,
-  required Size size,
-  required double devicePixelRatio,
-  required double maxSigma,
+  required int pass,
+  required Rect strip,
+  required Size layer,
+  required double sigma,
   required double falloff,
   required ProgressiveBlurDirection direction,
-  required double axis,
-  Rect? clipBounds,
-  Rect? cornerRect,
-  BorderRadius cornerRadii = BorderRadius.zero,
-  bool isSuperellipse = false,
+  required double split,
+  bool linear = true,
+  Rect? box,
+  Rect cornerRect = Rect.zero,
+  List<double> cornerZones = const [0, 0, 0, 0],
+  List<double> cornerExponents = const [2, 2, 2, 2],
 }) {
-  final dpr = devicePixelRatio;
-  final bL = clipBounds != null ? clipBounds.left * dpr : 0.0;
-  final bT = clipBounds != null ? clipBounds.top * dpr : 0.0;
-  final bR = clipBounds != null ? clipBounds.right * dpr : _kUnboundedClipPx;
-  final bB = clipBounds != null ? clipBounds.bottom * dpr : _kUnboundedClipPx;
+  final length = direction._isVertical ? strip.height : strip.width;
+  final stored = _storedOffset(length, split);
 
-  final cL = cornerRect != null ? cornerRect.left * dpr : bL;
-  final cT = cornerRect != null ? cornerRect.top * dpr : bT;
-  final cR = cornerRect != null ? cornerRect.right * dpr : bR;
-  final cB = cornerRect != null ? cornerRect.bottom * dpr : bB;
-
-  final halfShortPx = cornerRect != null
-      ? math.min(cornerRect.width, cornerRect.height) * 0.5 * dpr
-      : 0.0;
-  final scaled = cornerRect != null
-      ? cornerRadii.toRRect(Offset.zero & cornerRect.size).scaleRadii()
-      : RRect.zero;
-  final (zTL, eTL) = _progressiveBlurCornerLame(
-    radiusPx: math.max(scaled.tlRadiusX, scaled.tlRadiusY) * dpr,
-    halfShortPx: halfShortPx,
-    isSuperellipse: isSuperellipse,
-  );
-  final (zTR, eTR) = _progressiveBlurCornerLame(
-    radiusPx: math.max(scaled.trRadiusX, scaled.trRadiusY) * dpr,
-    halfShortPx: halfShortPx,
-    isSuperellipse: isSuperellipse,
-  );
-  final (zBR, eBR) = _progressiveBlurCornerLame(
-    radiusPx: math.max(scaled.brRadiusX, scaled.brRadiusY) * dpr,
-    halfShortPx: halfShortPx,
-    isSuperellipse: isSuperellipse,
-  );
-  final (zBL, eBL) = _progressiveBlurCornerLame(
-    radiusPx: math.max(scaled.blRadiusX, scaled.blRadiusY) * dpr,
-    halfShortPx: halfShortPx,
-    isSuperellipse: isSuperellipse,
-  );
+  // The part of the layer that the pass has to blur, counted from the strong edge.
+  // One more pixel is for a strip that doesn't begin or end on a whole pixel.
+  final to = switch (pass) {
+    0 when split > 0 => stored +
+        _furthestLine(
+          sigma: sigma,
+          falloff: falloff,
+          length: length,
+          split: split,
+        ),
+    1 => split,
+    _ => length + 1,
+  };
+  final around = strip.inflate(1);
+  final work = switch (direction) {
+    ProgressiveBlurDirection.topToBottom =>
+      Rect.fromLTRB(around.left, around.top, around.right, strip.top + to),
+    ProgressiveBlurDirection.bottomToTop => Rect.fromLTRB(
+        around.left, strip.bottom - to, around.right, around.bottom),
+    ProgressiveBlurDirection.leftToRight =>
+      Rect.fromLTRB(around.left, around.top, strip.left + to, around.bottom),
+    ProgressiveBlurDirection.rightToLeft =>
+      Rect.fromLTRB(strip.right - to, around.top, around.right, around.bottom),
+  };
+  final readable = box ?? Offset.zero & layer;
 
   return <double>[
-    maxSigma * dpr,
+    sigma,
     falloff,
     direction._uniform,
-    axis, // 0 = horizontal, 1 = vertical
-    origin.dx * dpr,
-    origin.dy * dpr,
-    size.width * dpr,
-    size.height * dpr,
-    bL,
-    bT,
-    bR,
-    bB,
-    cL,
-    cT,
-    cR,
-    cB,
-    zTL,
-    zTR,
-    zBR,
-    zBL,
-    eTL,
-    eTR,
-    eBR,
-    eBL,
+    pass.toDouble(),
+    layer.width,
+    layer.height,
+    strip.left,
+    strip.top,
+    strip.width,
+    strip.height,
+    split,
+    stored,
+    linear ? 2 : 1,
+    work.left,
+    work.top,
+    work.right,
+    work.bottom,
+    readable.left,
+    readable.top,
+    readable.right,
+    readable.bottom,
+    cornerRect.left,
+    cornerRect.top,
+    cornerRect.right,
+    cornerRect.bottom,
+    ...cornerZones,
+    ...cornerExponents,
   ];
 }
 
 // Everything below is reachable only with a compiled FragmentProgram, which a
-// headless VM never provides — so it cannot be exercised by `flutter test`, and
-// the region maths is factored into [progressiveBlurUniforms] above so that the
-// part which CAN be tested, is.
+// headless VM never provides — so it cannot be exercised by a plain
+// `flutter test` (only with `--enable-impeller`), and the maths is factored into
+// the functions above so that the part which CAN be tested everywhere, is.
 // coverage:ignore-start
 
+/// What the taps may read: an enclosing clip with its rounded corners, in device
+/// pixels.
 @immutable
 final class _SamplingClipPx {
   const _SamplingClipPx({
@@ -425,6 +551,23 @@ final class _SamplingClipPx {
   final double expTR;
   final double expBR;
   final double expBL;
+
+  bool get isRounded =>
+      zoneTL > 0.5 || zoneTR > 0.5 || zoneBR > 0.5 || zoneBL > 0.5;
+
+  _SamplingClipPx copyWith({required Rect bounds, required Rect cornerRect}) =>
+      _SamplingClipPx(
+        bounds: bounds,
+        cornerRect: cornerRect,
+        zoneTL: zoneTL,
+        zoneTR: zoneTR,
+        zoneBR: zoneBR,
+        zoneBL: zoneBL,
+        expTL: expTL,
+        expTR: expTR,
+        expBR: expBR,
+        expBL: expBL,
+      );
 
   @override
   bool operator ==(Object other) =>
@@ -602,66 +745,95 @@ _SamplingClipPx _mergeNestedRoundedClips({
   );
 }
 
-/// Applies the two-pass shader as a backdrop filter.
+/// Where a strip is, as far as its shaders and clips are concerned.
+@immutable
+final class _Placement {
+  const _Placement({
+    required this.isOwn,
+    required this.layer,
+    required this.strip,
+    required this.reads,
+    required this.sigma,
+    required this.split,
+    required this.layerClip,
+    required this.stripClip,
+  });
+
+  /// Whether the passes work on a small layer of the strip's own.
+  final bool isOwn;
+
+  /// The size of the layer that the passes work on, and in its device pixels, the
+  /// strip and what the taps may read.
+  final Size layer;
+  final Rect strip;
+  final _SamplingClipPx reads;
+  final double sigma;
+  final double split;
+
+  /// The clips around the strip's own layer and around the strip, in the strip's
+  /// own logical pixels.
+  final Rect layerClip;
+  final Rect stripClip;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _Placement &&
+          isOwn == other.isOwn &&
+          layer == other.layer &&
+          strip == other.strip &&
+          reads == other.reads &&
+          sigma == other.sigma &&
+          split == other.split &&
+          layerClip == other.layerClip &&
+          stripClip == other.stripClip;
+
+  @override
+  int get hashCode => Object.hash(
+        isOwn,
+        layer,
+        strip,
+        reads,
+        sigma,
+        split,
+        layerClip,
+        stripClip,
+      );
+}
+
+/// Applies the passes of the shader as a backdrop filter.
 ///
 /// A render object rather than a [BackdropFilter] under a [LayoutBuilder]
-/// because the region rectangle is only knowable — and only stays current — at
-/// paint time. Two consequences fall out of that:
-///
-///  * The widget's offset within the backdrop layer changes whenever an
-///    ancestor MOVES it: a sheet being dragged, a scroll, an animated inset.
-///    Those move it by repainting, not by rebuilding, so an offset read during
-///    build (or in a post-frame callback) is stale for as long as the motion
-///    lasts, and the gradient is normalised over the wrong rectangle the whole
-///    time.
-///  * Even a paint-time read goes stale when the motion does NOT repaint this
-///    render object: under a repaint boundary, a route transition (or any
-///    animated ancestor) only moves the boundary's retained layer, and the
-///    origin the last paint baked into the uniforms stays. If that paint landed
-///    mid-transition, the region is offset from where the widget ends up and
-///    the blur is missing or misplaced until something else repaints.
-///    [TransformTrackingRenderObjectMixin] closes that gap the way the glass
-///    render objects do: its layer compares the render object's transform at
-///    compositing time and requests a repaint when it changed.
-///  * Dropping the [LayoutBuilder] also lets a [ProgressiveBlur] sit under a
-///    parent that asks for intrinsic dimensions, which LayoutBuilder refuses to
-///    answer.
-class _ProgressiveBlurLayer extends SingleChildRenderObjectWidget {
+/// because the region rectangle is only knowable — and only stays current —
+/// while the frame is composited, see [_StripLayer]. Dropping the
+/// [LayoutBuilder] also lets a [ProgressiveBlur] sit under a parent that asks
+/// for intrinsic dimensions, which LayoutBuilder refuses to answer.
+class _ProgressiveBlurLayer extends LeafRenderObjectWidget {
   const _ProgressiveBlurLayer({
-    required this.hShader,
-    required this.vShader,
-    this.edgeShader,
+    required this.shaders,
     required this.maxSigma,
     required this.falloff,
     required this.direction,
     required this.devicePixelRatio,
     this.backdropKey,
-    this.skipParentClip = false,
-    required Widget super.child,
   });
 
-  final ui.FragmentShader hShader;
-  final ui.FragmentShader vShader;
-  final ui.FragmentShader? edgeShader;
+  final List<ui.FragmentShader> shaders;
   final double maxSigma;
   final double falloff;
   final ProgressiveBlurDirection direction;
   final double devicePixelRatio;
   final BackdropKey? backdropKey;
-  final bool skipParentClip;
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
       _RenderProgressiveBlur(
-        hShader: hShader,
-        vShader: vShader,
-        edgeShader: edgeShader,
+        shaders: shaders,
         maxSigma: maxSigma,
         falloff: falloff,
         direction: direction,
         devicePixelRatio: devicePixelRatio,
         backdropKey: backdropKey,
-        skipParentClip: skipParentClip,
       );
 
   @override
@@ -670,228 +842,292 @@ class _ProgressiveBlurLayer extends SingleChildRenderObjectWidget {
     _RenderProgressiveBlur renderObject,
   ) =>
       renderObject.update(
-        hShader: hShader,
-        vShader: vShader,
-        edgeShader: edgeShader,
+        shaders: shaders,
         maxSigma: maxSigma,
         falloff: falloff,
         direction: direction,
         devicePixelRatio: devicePixelRatio,
         backdropKey: backdropKey,
-        skipParentClip: skipParentClip,
       );
+}
+
+/// Holds the layers of a strip, and puts them together when a frame is composited.
+///
+/// That is the first time at which everything is known that they depend on. An
+/// ancestor MOVES the strip without rebuilding it: a sheet being dragged, a scroll,
+/// an animated inset. Under a repaint boundary it doesn't even repaint it: a route
+/// transition (or any animated ancestor) only moves the boundary's retained layer.
+/// A [LiquidGlassRenderObject] around the strip can open or close its backdrop pass
+/// later in the same paint flush. A position read any earlier would be stale, and the
+/// gradient normalised over the wrong rectangle.
+class _StripLayer extends ContainerLayer {
+  _StripLayer(this._strip);
+
+  final _RenderProgressiveBlur _strip;
+
+  /// Where the strip was painted within the layer that this one is in.
+  Offset offset = Offset.zero;
+
+  /// What the children were made for, or null if they have to be made again.
+  (_Placement, {bool isFrame})? madeFor;
+
+  @override
+  bool get alwaysNeedsAddToScene => true;
+
+  @override
+  void addToScene(ui.SceneBuilder builder) {
+    if (_strip.attached && _strip.hasSize) {
+      // Everything else is an image that is made of a part of the page, such as the one
+      // that a [SnapshotWidget] shows.
+      final isFrame = attached &&
+          SchedulerBinding.instance.schedulerPhase ==
+              SchedulerPhase.persistentCallbacks;
+      _strip._compose(this, isFrame: isFrame);
+    }
+    addChildrenToScene(builder);
+  }
 }
 
 /// The shader-path render object, exposed so tests can mount it directly.
 @visibleForTesting
 typedef RenderProgressiveBlur = _RenderProgressiveBlur;
 
-class _RenderProgressiveBlur extends RenderProxyBox
-    with TransformTrackingRenderObjectMixin {
+class _RenderProgressiveBlur extends RenderBox {
   _RenderProgressiveBlur({
-    required ui.FragmentShader hShader,
-    required ui.FragmentShader vShader,
-    ui.FragmentShader? edgeShader,
+    required List<ui.FragmentShader> shaders,
     required double maxSigma,
     required double falloff,
     required ProgressiveBlurDirection direction,
     required double devicePixelRatio,
     BackdropKey? backdropKey,
-    bool skipParentClip = false,
-  })  : _hShader = hShader,
-        _vShader = vShader,
-        _edgeShader = edgeShader,
+  })  : _shaders = shaders,
         _maxSigma = maxSigma,
         _falloff = falloff,
         _direction = direction,
         _devicePixelRatio = devicePixelRatio,
-        _backdropKey = backdropKey,
-        _skipParentClip = skipParentClip;
+        _backdropKey = backdropKey;
 
-  ui.FragmentShader _hShader;
-  ui.FragmentShader _vShader;
-  ui.FragmentShader? _edgeShader;
+  List<ui.FragmentShader> _shaders;
   double _maxSigma;
   double _falloff;
   ProgressiveBlurDirection _direction;
   double _devicePixelRatio;
   BackdropKey? _backdropKey;
-  bool _skipParentClip;
-
-  ui.ImageFilter? _cachedFilter;
-  ui.ImageFilter? _cachedEdgeFilter;
-  bool? _cachedSplit;
-  Offset? _cachedOffset;
-  Offset? _cachedWholeTexelsPx;
-  BackdropKey? _ownBackdropKey;
-  Offset? _cachedOriginPx;
-  Size? _cachedSize;
-  _SamplingClipPx? _cachedClip;
 
   /// One setter for the lot: every field arrives from the same widget on the
   /// same rebuild, so a single comparison is all the change detection this
   /// needs. The shaders are compared by identity — they are long-lived
   /// [ui.FragmentShader] instances owned by the [State], not values.
   void update({
-    required ui.FragmentShader hShader,
-    required ui.FragmentShader vShader,
-    ui.FragmentShader? edgeShader,
+    required List<ui.FragmentShader> shaders,
     required double maxSigma,
     required double falloff,
     required ProgressiveBlurDirection direction,
     required double devicePixelRatio,
     BackdropKey? backdropKey,
-    bool skipParentClip = false,
   }) {
-    if (identical(_hShader, hShader) &&
-        identical(_vShader, vShader) &&
-        identical(_edgeShader, edgeShader) &&
+    if (identical(_shaders, shaders) &&
         _maxSigma == maxSigma &&
         _falloff == falloff &&
         _direction == direction &&
         _devicePixelRatio == devicePixelRatio &&
-        identical(_backdropKey, backdropKey) &&
-        _skipParentClip == skipParentClip) {
+        identical(_backdropKey, backdropKey)) {
       return;
     }
-    _hShader = hShader;
-    _vShader = vShader;
-    _edgeShader = edgeShader;
+    _shaders = shaders;
     _maxSigma = maxSigma;
     _falloff = falloff;
     _direction = direction;
     _devicePixelRatio = devicePixelRatio;
     _backdropKey = backdropKey;
-    _skipParentClip = skipParentClip;
-    _cachedFilter = null;
+    layer?.madeFor = null;
     markNeedsPaint();
   }
 
-  // The mixin owns `layer` (its transform-tracking layer), so the backdrop
-  // layer lives in its own handle.
-  final _blur = LayerHandle<BackdropFilterLayer>();
-  final _edgeBlur = LayerHandle<BackdropFilterLayer>();
-  final _strongClip = LayerHandle<ClipRectLayer>();
-  final _edgeClip = LayerHandle<ClipRectLayer>();
+  @override
+  bool get sizedByParent => true;
 
   @override
-  void onTransformChanged() => markNeedsPaint();
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
 
   @override
-  GeometryTransformTrackingLayer setUpLayer(Offset offset) =>
-      super.setUpLayer(offset)..updateAtComposite = _reconcilePassAtComposite;
+  bool get alwaysNeedsCompositing => true;
 
-  /// Physical-pixel origin and enclosing clip contour inside the Impeller
-  /// compositor pass that this [BackdropFilterLayer] actually samples from —
-  /// matching `FlutterFragCoord()` inside `progressive_blur.frag`.
-  (
-    Offset originPx,
-    _SamplingClipPx clip,
-    Offset passSizePx,
-    Offset wholeTexelsPx,
-  ) _computePassGeometry() {
-    final dpr = _devicePixelRatio;
-    final filterTransform = findEnclosingImageFilterTransform(this);
-    final filterChild = filterTransform?.child;
-    final originInSpace = localToGlobal(Offset.zero, ancestor: filterChild);
-    final passRect = findEnclosingBackdropPassRect(this);
+  @override
+  _StripLayer? get layer => super.layer as _StripLayer?;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (size.isEmpty) {
+      layer = null;
+      return;
+    }
+    final strip = layer ??= _StripLayer(this);
+    if (strip.offset != offset) {
+      strip
+        ..offset = offset
+        ..madeFor = null;
+    }
+    context.addLayer(strip);
+  }
+
+  /// Works out where the strip is now, in the pixels that Impeller draws the page
+  /// with.
+  _Placement _place({required bool isFrame}) {
+    // Below a transform that the engine applies to a finished image, everything is
+    // laid out in the pixels of that image.
+    final space = findEnclosingImageFilterTransform(this)?.child;
+    final transform = getTransformTo(space);
+    final strip = _toPx(
+      MatrixUtils.transformRect(transform, Offset.zero & size),
+    );
+
     // Impeller allocates offscreen pass textures on whole physical pixel
     // boundaries (matching LiquidGlassRenderObject.writeScreenUniformsWith).
-    final passOriginPx = passRect == null
-        ? Offset.zero
-        : Offset(
-            (passRect.left * dpr).floorToDouble(),
-            (passRect.top * dpr).floorToDouble(),
-          );
-    final originPx = originInSpace * dpr - passOriginPx;
-    final clip = _resolveSamplingClipPx(
-      dpr: dpr,
-      filterTransform: filterTransform,
-      filterChild: filterChild,
-      passOriginPx: passOriginPx,
-    );
-    // The size of the pass, and how far it reaches in whole half-resolution
-    // texels. With an odd size the last texel is half content and half
-    // nothing, and no tap may read it. Only the size of the root pass is
-    // known: an enclosing pass is sized by the engine, and there the blur
-    // stays at full resolution. It also stays at full resolution while an
-    // ancestor scales, rotates or skews the strip (a route being pushed back,
-    // a hero zoom, a FittedBox) or filters it through a transform: the
-    // half-resolution texels are laid out along the pixels of the pass, which
-    // the strip then no longer follows.
-    Offset passSizePx = const Offset(_kUnboundedClipPx, _kUnboundedClipPx);
-    var wholeTexelsPx = passSizePx;
-    if (passRect == null && filterTransform == null && _isOnlyTranslated()) {
-      RenderObject? node = parent;
-      while (node != null && node is! RenderView) {
-        node = node.parent;
-      }
-      if (node is RenderView) {
-        final view = node.flutterView.physicalSize;
-        passSizePx = Offset(view.width, view.height);
-        wholeTexelsPx = Offset(
-          (view.width / 2).floorToDouble() * 2,
-          (view.height / 2).floorToDouble() * 2,
-        );
-      }
+    final Rect? page;
+    if (findEnclosingBackdropPassRect(this) case final passRect?) {
+      final rect = _toPx(passRect);
+      page = Rect.fromLTRB(
+        rect.left.floorToDouble(),
+        rect.top.floorToDouble(),
+        rect.right.ceilToDouble(),
+        rect.bottom.ceilToDouble(),
+      );
+    } else {
+      // An image can begin and end anywhere, and show what is off screen.
+      page = isFrame ? _viewPx() : null;
     }
-    return (originPx, clip, passSizePx, wholeTexelsPx);
+    final (reads, visible) = _resolveClips(space: space, page: page);
+
+    final m = transform.storage;
+    final scale = math.sqrt((m[0] * m[5] - m[1] * m[4]).abs());
+    // A layer of its own is an upright rectangle on whole pixels, which the strip has
+    // to line up with.
+    final isUpright = m[0] > 0 &&
+        m[5] > 0 &&
+        [m[1], m[4], m[3], m[7], m[15] - 1].every((v) => v.abs() < 1e-6);
+
+    final sigma = _maxSigma * _devicePixelRatio * scale;
+    final (:rect, :isOwn, :split) = progressiveBlurLayer(
+      strip: strip,
+      visible: visible,
+      page: page,
+      sigma: sigma,
+      falloff: _falloff,
+      direction: _direction,
+      allowOwn: isUpright && ProgressiveBlur.debugOwnLayer,
+    );
+
+    // In the strip's own logical pixels. A clip that is a tiny bit smaller than whole
+    // pixels ends up on them, whichever way the engine rounds.
+    final pxPerX = _devicePixelRatio * m[0];
+    final pxPerY = _devicePixelRatio * m[5];
+    Rect toLocal(Rect px) => Rect.fromLTRB(
+          (px.left - strip.left + 0.0625) / pxPerX,
+          (px.top - strip.top + 0.0625) / pxPerY,
+          (px.right - strip.left - 0.0625) / pxPerX,
+          (px.bottom - strip.top - 0.0625) / pxPerY,
+        );
+
+    final origin = -rect.topLeft;
+    final readable = _readable(strip, page, reads);
+    return _Placement(
+      isOwn: isOwn,
+      layer: rect.size,
+      strip: strip.shift(origin),
+      reads: reads.copyWith(
+        bounds:
+            rect.isEmpty ? readable : readable.intersect(rect).shift(origin),
+        cornerRect:
+            reads.isRounded ? reads.cornerRect.shift(origin) : Rect.zero,
+      ),
+      sigma: sigma,
+      split: split,
+      layerClip: isOwn ? toLocal(rect) : Rect.zero,
+      stripClip: isOwn
+          ? toLocal(_wholePixels(strip).intersect(rect))
+          : Offset.zero & size,
+    );
   }
 
-  /// Whether a logical pixel of this strip is a logical pixel of the view:
-  /// no ancestor scales, rotates or skews it.
-  bool _isOnlyTranslated() {
-    final transform = getTransformTo(null);
-    final origin = MatrixUtils.transformPoint(transform, Offset.zero);
-    final x =
-        MatrixUtils.transformPoint(transform, const Offset(1, 0)) - origin;
-    final y =
-        MatrixUtils.transformPoint(transform, const Offset(0, 1)) - origin;
-    const tolerance = 1e-6;
-    return (x.dx - 1).abs() < tolerance &&
-        x.dy.abs() < tolerance &&
-        y.dx.abs() < tolerance &&
-        (y.dy - 1).abs() < tolerance;
+  /// From logical to device pixels, in steps of 1/256, so that a strip that has moved
+  /// by whole pixels is placed in exactly the same way as before.
+  Rect _toPx(Rect logical) {
+    double px(double v) => (v * _devicePixelRatio * 256).roundToDouble() / 256;
+    return Rect.fromLTRB(
+      px(logical.left),
+      px(logical.top),
+      px(logical.right),
+      px(logical.bottom),
+    );
   }
 
-  /// Intersects enclosing clip ancestors inside the current backdrop pass so
+  /// The view that this strip is in, in device pixels.
+  Rect? _viewPx() {
+    RenderObject? node = parent;
+    while (node != null && node is! RenderView) {
+      node = node.parent;
+    }
+    return node is RenderView ? _toPx(Offset.zero & node.size) : null;
+  }
+
+  /// What the taps may read: nothing past an enclosing clip, and nothing past the
+  /// strip's own strong and lateral edges.
+  Rect _readable(Rect strip, Rect? page, _SamplingClipPx clip) {
+    // A clip edge that is also the edge of the page has nothing past it. Next to a
+    // rounded corner it needs its margin anyway, because the corner's G2 superellipse
+    // shoulder begins anti-aliasing on row/column 0 across the full corner zone (#619).
+    double inset(double depth, double zone, double otherZone) =>
+        depth > 0.5 || zone > 0.5 || otherZone > 0.5 ? _kEdgeAaInsetPx : 0;
+    final b = clip.bounds;
+    page ??= Rect.largest;
+    var left = b.left + inset(b.left - page.left, clip.zoneTL, clip.zoneBL);
+    var top = b.top + inset(b.top - page.top, clip.zoneTL, clip.zoneTR);
+    var right = b.right - inset(page.right - b.right, clip.zoneTR, clip.zoneBR);
+    var bottom =
+        b.bottom - inset(page.bottom - b.bottom, clip.zoneBR, clip.zoneBL);
+
+    final shown = _wholePixels(strip);
+    if (_direction != ProgressiveBlurDirection.rightToLeft) {
+      left = math.max(left, shown.left);
+    }
+    if (_direction != ProgressiveBlurDirection.bottomToTop) {
+      top = math.max(top, shown.top);
+    }
+    if (_direction != ProgressiveBlurDirection.leftToRight) {
+      right = math.min(right, shown.right);
+    }
+    if (_direction != ProgressiveBlurDirection.topToBottom) {
+      bottom = math.min(bottom, shown.bottom);
+    }
+    return Rect.fromLTRB(
+      left.ceilToDouble(),
+      top.ceilToDouble(),
+      right.floorToDouble(),
+      bottom.floorToDouble(),
+    );
+  }
+
+  /// Resolves the clips around this strip.
+  ///
+  /// The first result intersects the ones inside the current backdrop pass, so
   /// Gaussian blur taps never cross a sheet's top edge or rounded corners into
-  /// exterior modal-barrier pixels (#619).
-  _SamplingClipPx _resolveSamplingClipPx({
-    required double dpr,
-    required RenderTransform? filterTransform,
-    required RenderObject? filterChild,
-    required Offset passOriginPx,
+  /// exterior modal-barrier pixels (#619). The second one is what all of them leave
+  /// of the page. The engine makes no layer larger than that.
+  (_SamplingClipPx, Rect visible) _resolveClips({
+    required RenderObject? space,
+    required Rect? page,
   }) {
-    double bL = 0.0;
-    double bT = 0.0;
-    double bR = _kUnboundedClipPx;
-    double bB = _kUnboundedClipPx;
+    var bounds = page ?? Rect.largest;
+    var visible = bounds;
 
     // Fast path keeps 0 or 1 rounded clip with zero List allocation; only
     // allocate when 2+ rounded clip ancestors are nested inside the same pass.
     _RoundedClipCandidate? firstRounded;
     List<_RoundedClipCandidate>? nestedRounded;
 
-    Rect toPassPx(RenderBox node, Rect local) {
-      final transformed = MatrixUtils.transformRect(
-        node.getTransformTo(filterChild),
-        local,
-      );
-      return Rect.fromLTRB(
-        transformed.left * dpr - passOriginPx.dx,
-        transformed.top * dpr - passOriginPx.dy,
-        transformed.right * dpr - passOriginPx.dx,
-        transformed.bottom * dpr - passOriginPx.dy,
-      );
-    }
-
-    void intersectBounds(Rect r) {
-      if (r.left > bL) bL = r.left;
-      if (r.top > bT) bT = r.top;
-      if (r.right < bR) bR = r.right;
-      if (r.bottom < bB) bB = r.bottom;
-    }
+    Rect toPagePx(RenderObject node, Rect local) =>
+        _toPx(MatrixUtils.transformRect(node.getTransformTo(space), local));
 
     void recordRounded(
       RenderBox node,
@@ -899,31 +1135,22 @@ class _RenderProgressiveBlur extends RenderProxyBox
       required bool isSuperellipse,
     }) {
       final scaled = localRRect.scaleRadii();
-      final rectPx = toPassPx(node, scaled.outerRect);
-      intersectBounds(rectPx);
+      final rectPx = toPagePx(node, scaled.outerRect);
+      bounds = bounds.intersect(rectPx);
+      final dpr = _devicePixelRatio;
       final sx = scaled.width > 0 ? rectPx.width / scaled.width : dpr;
       final sy = scaled.height > 0 ? rectPx.height / scaled.height : dpr;
       final halfShortPx = math.min(rectPx.width, rectPx.height) * 0.5;
-      final (tlZ, tlE) = _progressiveBlurCornerLame(
-        radiusPx: math.max(scaled.tlRadiusX * sx, scaled.tlRadiusY * sy),
-        halfShortPx: halfShortPx,
-        isSuperellipse: isSuperellipse,
-      );
-      final (trZ, trE) = _progressiveBlurCornerLame(
-        radiusPx: math.max(scaled.trRadiusX * sx, scaled.trRadiusY * sy),
-        halfShortPx: halfShortPx,
-        isSuperellipse: isSuperellipse,
-      );
-      final (brZ, brE) = _progressiveBlurCornerLame(
-        radiusPx: math.max(scaled.brRadiusX * sx, scaled.brRadiusY * sy),
-        halfShortPx: halfShortPx,
-        isSuperellipse: isSuperellipse,
-      );
-      final (blZ, blE) = _progressiveBlurCornerLame(
-        radiusPx: math.max(scaled.blRadiusX * sx, scaled.blRadiusY * sy),
-        halfShortPx: halfShortPx,
-        isSuperellipse: isSuperellipse,
-      );
+      (double, double) lame(double radiusX, double radiusY) =>
+          progressiveBlurCornerLame(
+            radiusPx: math.max(radiusX * sx, radiusY * sy),
+            halfShortPx: halfShortPx,
+            isSuperellipse: isSuperellipse,
+          );
+      final (tlZ, tlE) = lame(scaled.tlRadiusX, scaled.tlRadiusY);
+      final (trZ, trE) = lame(scaled.trRadiusX, scaled.trRadiusY);
+      final (brZ, brE) = lame(scaled.brRadiusX, scaled.brRadiusY);
+      final (blZ, blE) = lame(scaled.blRadiusX, scaled.blRadiusY);
       if (tlZ > 0.5 || trZ > 0.5 || brZ > 0.5 || blZ > 0.5) {
         final cand = (
           rect: rectPx,
@@ -944,437 +1171,250 @@ class _RenderProgressiveBlur extends RenderProxyBox
       }
     }
 
-    // Skip ProgressiveBlur's own wrapper ClipRect so the opposite (sharp) edge
-    // remains open to sample scrolling content just beyond a short blur strip.
-    RenderObject? cursor = _skipParentClip ? parent?.parent : parent;
     bool passedThroughGlassShape = false;
-    while (cursor != null && !identical(cursor, filterTransform)) {
-      if (cursor is RenderLiquidGlass) {
-        passedThroughGlassShape = true;
-        cursor = cursor.parent;
-        continue;
+    bool insidePass = true;
+    RenderObject child = this;
+    RenderObject? cursor = parent;
+    while (cursor != null && !identical(child, space)) {
+      final clip = cursor is RenderViewportBase
+          // A viewport only answers with what it leaves of this sliver.
+          ? (cursor.clipBehavior == Clip.none
+              ? null
+              : Offset.zero & cursor.size)
+          : cursor.describeApproximatePaintClip(child);
+      if (clip != null && clip.isFinite) {
+        visible = visible.intersect(toPagePx(cursor, clip));
       }
 
-      bool isSaveLayerClip = false;
-      if (cursor is RenderBox && cursor.hasSize) {
-        switch (cursor) {
-          case RenderClipRSuperellipse(:final clipBehavior)
-              when clipBehavior != Clip.none:
-            isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
-            final clipper = cursor.clipper;
-            final RRect rrect;
-            if (clipper != null) {
-              final rs = clipper.getClip(cursor.size);
-              rrect = RRect.fromRectAndCorners(
-                rs.outerRect,
-                topLeft: Radius.elliptical(rs.tlRadiusX, rs.tlRadiusY),
-                topRight: Radius.elliptical(rs.trRadiusX, rs.trRadiusY),
-                bottomRight: Radius.elliptical(rs.brRadiusX, rs.brRadiusY),
-                bottomLeft: Radius.elliptical(rs.blRadiusX, rs.blRadiusY),
-              );
-            } else {
-              rrect = cursor.borderRadius
-                  .resolve(cursor.textDirection)
-                  .toRRect(Offset.zero & cursor.size);
+      if (insidePass) {
+        if (cursor is RenderLiquidGlass) {
+          passedThroughGlassShape = true;
+        } else {
+          bool isSaveLayerClip = false;
+          if (cursor is RenderBox && cursor.hasSize) {
+            switch (cursor) {
+              case RenderClipRSuperellipse(:final clipBehavior)
+                  when clipBehavior != Clip.none:
+                isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
+                final clipper = cursor.clipper;
+                final RRect rrect;
+                if (clipper != null) {
+                  final rs = clipper.getClip(cursor.size);
+                  rrect = RRect.fromRectAndCorners(
+                    rs.outerRect,
+                    topLeft: Radius.elliptical(rs.tlRadiusX, rs.tlRadiusY),
+                    topRight: Radius.elliptical(rs.trRadiusX, rs.trRadiusY),
+                    bottomRight: Radius.elliptical(rs.brRadiusX, rs.brRadiusY),
+                    bottomLeft: Radius.elliptical(rs.blRadiusX, rs.blRadiusY),
+                  );
+                } else {
+                  rrect = cursor.borderRadius
+                      .resolve(cursor.textDirection)
+                      .toRRect(Offset.zero & cursor.size);
+                }
+                recordRounded(cursor, rrect, isSuperellipse: true);
+              case RenderClipRRect(:final clipBehavior)
+                  when clipBehavior != Clip.none:
+                isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
+                final rrect = cursor.clipper?.getClip(cursor.size) ??
+                    cursor.borderRadius
+                        .resolve(cursor.textDirection)
+                        .toRRect(Offset.zero & cursor.size);
+                recordRounded(cursor, rrect, isSuperellipse: false);
+              case RenderClipRect(:final clipBehavior)
+                  when clipBehavior != Clip.none:
+                isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
+                final local = cursor.clipper?.getClip(cursor.size) ??
+                    (Offset.zero & cursor.size);
+                bounds = bounds.intersect(toPagePx(cursor, local));
+              case RenderPhysicalModel(:final clipBehavior, :final shape)
+                  when clipBehavior != Clip.none && shape == BoxShape.rectangle:
+                isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
+                final br = cursor.borderRadius;
+                if (br != null && br != BorderRadius.zero) {
+                  recordRounded(
+                    cursor,
+                    br.toRRect(Offset.zero & cursor.size),
+                    isSuperellipse: false,
+                  );
+                } else {
+                  bounds = bounds.intersect(
+                    toPagePx(cursor, Offset.zero & cursor.size),
+                  );
+                }
+              default:
+                break;
             }
-            recordRounded(cursor, rrect, isSuperellipse: true);
-          case RenderClipRRect(:final clipBehavior)
-              when clipBehavior != Clip.none:
-            isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
-            final rrect = cursor.clipper?.getClip(cursor.size) ??
-                cursor.borderRadius
-                    .resolve(cursor.textDirection)
-                    .toRRect(Offset.zero & cursor.size);
-            recordRounded(cursor, rrect, isSuperellipse: false);
-          case RenderClipRect(:final clipBehavior)
-              when clipBehavior != Clip.none:
-            isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
-            final local = cursor.clipper?.getClip(cursor.size) ??
-                (Offset.zero & cursor.size);
-            intersectBounds(toPassPx(cursor, local));
-          case RenderPhysicalModel(:final clipBehavior, :final shape)
-              when clipBehavior != Clip.none && shape == BoxShape.rectangle:
-            isSaveLayerClip = clipBehavior == Clip.antiAliasWithSaveLayer;
-            final br = cursor.borderRadius;
-            if (br != null && br != BorderRadius.zero) {
-              recordRounded(
+          }
+          insidePass = !isSaveLayerClip &&
+              !isBackdropPassBoundary(
                 cursor,
-                br.toRRect(Offset.zero & cursor.size),
-                isSuperellipse: false,
+                passedThroughGlassShape: passedThroughGlassShape,
               );
-            } else {
-              intersectBounds(toPassPx(cursor, Offset.zero & cursor.size));
-            }
-          default:
-            break;
+          if (cursor is LiquidGlassRenderObject) {
+            passedThroughGlassShape = false;
+          }
         }
       }
-
-      if (isSaveLayerClip) break;
-      final isBoundary = isBackdropPassBoundary(
-        cursor,
-        passedThroughGlassShape: passedThroughGlassShape,
-      );
-      if (cursor is LiquidGlassRenderObject) {
-        passedThroughGlassShape = false;
-      }
-      if (isBoundary) break;
+      child = cursor;
       cursor = cursor.parent;
     }
 
-    final bounds = Rect.fromLTRB(bL, bT, bR, bB);
     if (nestedRounded != null) {
-      return _mergeNestedRoundedClips(
+      final merged = _mergeNestedRoundedClips(
         bounds: bounds,
         clips: nestedRounded!,
         direction: _direction,
       );
+      return (merged, visible);
     }
-    if (firstRounded case final c?) {
-      return _SamplingClipPx(
-        bounds: bounds,
-        cornerRect: c.rect,
-        zoneTL: c.zTL,
-        zoneTR: c.zTR,
-        zoneBR: c.zBR,
-        zoneBL: c.zBL,
-        expTL: c.eTL,
-        expTR: c.eTR,
-        expBR: c.eBR,
-        expBL: c.eBL,
-      );
-    }
-    return _SamplingClipPx(
+    final c = firstRounded;
+    final clip = _SamplingClipPx(
       bounds: bounds,
-      cornerRect: bounds,
-      zoneTL: 0.0,
-      zoneTR: 0.0,
-      zoneBR: 0.0,
-      zoneBL: 0.0,
-      expTL: 2.0,
-      expTR: 2.0,
-      expBR: 2.0,
-      expBL: 2.0,
+      cornerRect: c?.rect ?? Rect.zero,
+      zoneTL: c?.zTL ?? 0.0,
+      zoneTR: c?.zTR ?? 0.0,
+      zoneBR: c?.zBR ?? 0.0,
+      zoneBL: c?.zBL ?? 0.0,
+      expTL: c?.eTL ?? 2.0,
+      expTR: c?.eTR ?? 2.0,
+      expBR: c?.eBR ?? 2.0,
+      expBL: c?.eBL ?? 2.0,
     );
+    return (clip, visible);
   }
 
-  /// Checks during `addToScene` (after `flushPaint`) whether the pass-relative
-  /// origin or enclosing clip contour changed — e.g. because an ancestor
-  /// [LiquidGlassRenderObject] opened/closed its backdrop pass later in the
-  /// same paint flush, a sheet's corner radius animated, or this strip moved
-  /// relative to its pass. Returning `true` when unchanged avoids redundant
-  /// repaints while idle or dragging an enclosing sheet.
-  bool _reconcilePassAtComposite() {
-    if (!attached || _cachedOriginPx == null || !hasSize) return true;
-    final Offset currentOriginPx;
-    final _SamplingClipPx currentClip;
-    final Offset currentWholeTexelsPx;
+  /// Makes the children of [layer] for where the strip is now, unless they already
+  /// are.
+  void _compose(_StripLayer layer, {required bool isFrame}) {
+    final _Placement placement;
     try {
-      (currentOriginPx, currentClip, _, currentWholeTexelsPx) =
-          _computePassGeometry();
+      placement = _place(isFrame: isFrame);
     } catch (_) {
-      return true;
-    }
-    if (currentOriginPx == _cachedOriginPx &&
-        currentClip == _cachedClip &&
-        currentWholeTexelsPx == _cachedWholeTexelsPx) {
-      return true;
-    }
-    final binding = SchedulerBinding.instance;
-    if (binding.schedulerPhase
-        case SchedulerPhase.idle || SchedulerPhase.postFrameCallbacks) {
-      markNeedsPaint();
-    } else {
-      binding.addPostFrameCallback((_) {
-        if (attached) markNeedsPaint();
-      });
-    }
-    return true;
-  }
-
-  @override
-  void dispose() {
-    _blur.layer = null;
-    _edgeBlur.layer = null;
-    _strongClip.layer = null;
-    _edgeClip.layer = null;
-    _cachedFilter = null;
-    _cachedEdgeFilter = null;
-    super.dispose();
-  }
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    if (child == null) {
-      _blur.layer = null;
-      _cachedOriginPx = null;
-      _cachedClip = null;
-      super.paint(context, offset);
+      // An ancestor is just being taken apart. What was there before will do.
       return;
     }
-    // The offset and enclosing clip contour in the Impeller backdrop pass's
-    // physical coordinate space — which is what the shader's FlutterFragCoord()
-    // is expressed in (root screen space when top-level, or relative to the
-    // nearest enclosing BackdropFilter / own-layer glass / ShaderMask /
-    // translucent Opacity / saveLayer clip / ImageFilterLayer subpass).
-    final (originPx, clip, passSizePx, wholeTexelsPx) = _computePassGeometry();
-    final dpr = _devicePixelRatio;
-    final maxSigmaPx = _maxSigma * dpr;
+    final wanted = (placement, isFrame: isFrame);
+    if (layer.madeFor == wanted) return;
+    layer
+      ..madeFor = wanted
+      ..removeAllChildren();
 
-    // Where the blur is strong, nothing finer than a few pixels survives it, so
-    // that part is blurred at half resolution: a quarter of the pixels in both
-    // passes and half the taps for the same gaussian. Towards the sharp end
-    // half resolution would soften text that is still readable, so the part of
-    // the strip below [_kHalfResolutionSigmaPx] keeps the full resolution. Its
-    // sigma is small enough to blur both axes in a single pass, which draws
-    // straight into the layer. Both parts replace what is under them and meet
-    // on a pixel border. All of this relies on linear filtering of the
-    // backdrop, which older Flutter versions do not offer for shader filters.
-    final edge = _edgeShader;
-    final wanted = ProgressiveBlur.debugHalfResolution &&
-        edge != null &&
-        probeShaderFilterQuality(_hShader) &&
-        passSizePx.dx < _kUnboundedClipPx &&
-        maxSigmaPx >= 2 * _kHalfResolutionSigmaPx &&
-        _falloff > 0;
-    final vertical = _direction == ProgressiveBlurDirection.topToBottom ||
-        _direction == ProgressiveBlurDirection.bottomToTop;
-    final strongFirst = _direction == ProgressiveBlurDirection.topToBottom ||
-        _direction == ProgressiveBlurDirection.leftToRight;
-    final extent = vertical ? size.height : size.width;
-    var strongPart = Offset.zero & size;
-    var edgePart = Rect.zero;
-    var tooShort = false;
-    if (wanted) {
-      // Length of the part whose sigma is at least the threshold, ending on an
-      // even pixel of the pass so that it covers whole half-resolution texels.
-      final g = 1 -
-          math
-              .pow(_kHalfResolutionSigmaPx / maxSigmaPx, 1 / _falloff)
-              .toDouble();
-      final startPx = vertical ? originPx.dy : originPx.dx;
-      final double length;
-      if (strongFirst) {
-        final endPx = ((startPx + g * extent * dpr) / 2).round() * 2.0;
-        length = ((endPx - startPx) / dpr).clamp(0.0, extent);
-      } else {
-        final endPx = startPx + extent * dpr;
-        final beginPx = ((endPx - g * extent * dpr) / 2).round() * 2.0;
-        length = ((endPx - beginPx) / dpr).clamp(0.0, extent);
-      }
-      final cut = strongFirst ? length : extent - length;
-      final before = vertical
-          ? Rect.fromLTRB(0, 0, size.width, cut)
-          : Rect.fromLTRB(0, 0, cut, size.height);
-      final after = vertical
-          ? Rect.fromLTRB(0, cut, size.width, size.height)
-          : Rect.fromLTRB(cut, 0, size.width, size.height);
-      strongPart = strongFirst ? before : after;
-      edgePart = strongFirst ? after : before;
-      // The cut lands on an even pixel, so a very short strip can leave one
-      // part with nothing in it. A layer for no pixels is not worth pushing,
-      // and the whole strip is then one pass as before.
-      final shortest = 2 / dpr - 1e-6;
-      final strongLength = vertical ? strongPart.height : strongPart.width;
-      final edgeLength = vertical ? edgePart.height : edgePart.width;
-      if (strongLength < shortest || edgeLength < shortest) {
-        tooShort = true;
-        strongPart = Offset.zero & size;
-        edgePart = Rect.zero;
-      }
-    }
-    final split = wanted && !tooShort;
-
-    if (_cachedFilter == null ||
-        _cachedSplit != split ||
-        _cachedOriginPx != originPx ||
-        _cachedWholeTexelsPx != wholeTexelsPx ||
-        _cachedOffset != offset ||
-        _cachedSize != size ||
-        _cachedClip != clip) {
-      final scale = split ? 0.5 : 1.0;
-      final limit = split
-          ? wholeTexelsPx
-          : const Offset(_kUnboundedClipPx, _kUnboundedClipPx);
-      final h = _hShader;
-      final v = _vShader;
-      _configure(h, 0, originPx, clip, scale: scale);
-      _configure(v, 1, originPx, clip, scale: scale);
-      // At full resolution the taps of a strong blur stay up to two pixels
-      // apart, as they always were. Pair taps need linear filtering.
-      final pairTaps = split ||
-          (ProgressiveBlur.debugEveryTexel && probeShaderFilterQuality(h));
-      for (final shader in [h, v]) {
-        _configureHalfResolution(
-          shader,
-          scale: scale,
-          limit: limit,
-          passSizePx: passSizePx,
-          pairTaps: pairTaps,
-        );
-      }
-      // Separable 2-pass: horizontal (inner) then vertical (outer) = a clean
-      // 2-D gaussian.
-      ui.ImageFilter passes(ui.FragmentShader h, ui.FragmentShader v) =>
-          ui.ImageFilter.compose(
-            outer: createShaderImageFilter(
-              v,
-              filterQuality: ui.FilterQuality.low,
-            ),
-            inner: createShaderImageFilter(
-              h,
-              filterQuality: ui.FilterQuality.low,
-            ),
-          );
-      var filter = passes(h, v);
-      if (split) {
-        // Halve the backdrop, blur it, and bring the result back to size. The
-        // matrices count in this layer's coordinates and scale about the point
-        // that is pixel (0, 0) of the pass, so one texel of the half-size copy
-        // covers two whole pixels of the pass, as the uniforms assume.
-        final zero = offset - originPx / dpr;
-        // Scaled back up, the result lands one pixel to the right of and below
-        // its place (the same at 1x, 2x and 3x), so it is moved back by it.
-        final back = -1 / dpr;
-        filter = ui.ImageFilter.compose(
-          outer: ui.ImageFilter.matrix(
-            (Matrix4.translationValues(zero.dx + back, zero.dy + back, 0)
-                  ..scaleByDouble(2, 2, 1, 1)
-                  ..translateByDouble(-zero.dx, -zero.dy, 0, 1))
-                .storage,
-            filterQuality: ui.FilterQuality.low,
-          ),
-          inner: ui.ImageFilter.compose(
-            outer: filter,
-            inner: ui.ImageFilter.matrix(
-              (Matrix4.translationValues(zero.dx, zero.dy, 0)
-                    ..scaleByDouble(0.5, 0.5, 1, 1)
-                    ..translateByDouble(-zero.dx, -zero.dy, 0, 1))
-                  .storage,
-              filterQuality: ui.FilterQuality.low,
-            ),
-          ),
-        );
-        // Blurs both axes at once, straight into the layer, so it reads
-        // nothing beyond itself.
-        _configure(edge, 2, originPx, clip);
-        _configureHalfResolution(
-          edge,
-        );
-        _cachedEdgeFilter = createShaderImageFilter(
-          edge,
-          filterQuality: ui.FilterQuality.low,
-        );
-      } else {
-        _cachedEdgeFilter = null;
-      }
-      _cachedFilter = filter;
-      _cachedSplit = split;
-      _cachedOriginPx = originPx;
-      _cachedOffset = offset;
-      _cachedWholeTexelsPx = wholeTexelsPx;
-      _cachedSize = size;
-      _cachedClip = clip;
-    }
-
+    // A backdrop filter otherwise reaches up to the nearest ancestor clip, and an
+    // unclipped band frosted the whole backdrop width. Under a Cupertino pop that is
+    // the route being revealed, which is translated, not clipped (#278).
+    //
     // The blurred copy replaces what is under it. In a layer that starts out
     // transparent (a clip with antiAliasWithSaveLayer, as modal sheets use) the
     // blur of text is translucent, and drawn over the text it left the sharp
     // glyphs visible.
-    final blur = (_blur.layer ??= BackdropFilterLayer())
-      ..blendMode = BlendMode.src
-      ..filter = _cachedFilter;
-    final edgeFilter = _cachedEdgeFilter;
-    if (edgeFilter == null) {
-      _strongClip.layer = null;
-      _edgeClip.layer = null;
-      _edgeBlur.layer = null;
-      blur.backdropKey = _backdropKey;
-      // `super.paint` pushes the tracking layer and paints the child.
-      context.pushLayer(blur, super.paint, offset);
+    final stripClip = placement.stripClip.shift(layer.offset);
+    ContainerLayer filtered(ui.ImageFilter filter, {BackdropKey? key}) =>
+        ClipRectLayer(clipRect: stripClip, clipBehavior: Clip.hardEdge)
+          ..append(
+            BackdropFilterLayer(filter: filter, blendMode: BlendMode.src)
+              ..backdropKey = key,
+          );
+
+    final blur = _blurFilter(placement);
+    if (!placement.isOwn) {
+      layer.append(filtered(blur, key: _backdropKey));
       return;
     }
-    // Both parts have to blur the same backdrop, not one the result of the
-    // other, so they always share a key.
-    final key = _backdropKey ?? (_ownBackdropKey ??= BackdropKey());
-    blur.backdropKey = key;
-    final edgeBlur = (_edgeBlur.layer ??= BackdropFilterLayer())
-      ..backdropKey = key
-      ..blendMode = BlendMode.src
-      ..filter = edgeFilter;
-    _strongClip.layer = context.pushClipRect(
-      needsCompositing,
-      offset,
-      strongPart,
-      (context, offset) => context.pushLayer(blur, super.paint, offset),
-      oldLayer: _strongClip.layer,
+    final copy = _copyFilter();
+    layer.append(
+      ClipPathLayer(
+        clipPath: _layerClip(placement, layer.offset),
+        clipBehavior: Clip.hardEdge,
+      )..append(
+          BackdropFilterLayer(filter: copy, blendMode: BlendMode.src)
+            ..backdropKey = _backdropKey
+            ..append(filtered(blur)),
+        ),
     );
-    _edgeClip.layer = context.pushClipRect(
-      needsCompositing,
-      offset,
-      edgePart,
-      (context, offset) => context.pushLayer(edgeBlur, _paintNothing, offset),
-      oldLayer: _edgeClip.layer,
-    );
+    if (!isFrame) {
+      // When a page ends with a backdrop filter inside another one, Impeller draws its
+      // image without clearing the depth buffer, and on Vulkan and OpenGL ES parts of it
+      // go missing. So it has to end with one that is not inside another one.
+      layer.append(filtered(copy));
+    }
   }
 
-  static void _paintNothing(PaintingContext context, Offset offset) {}
-
-  void _configure(
-    ui.FragmentShader shader,
-    double axis,
-    Offset originPx,
-    _SamplingClipPx clip, {
-    double scale = 1,
-  }) {
-    final dpr = _devicePixelRatio;
-    // The half-resolution shader counts in texels of its input.
-    final s = scale;
-    shader
-      ..setFloat(2, _maxSigma * dpr * s)
-      ..setFloat(3, _falloff)
-      ..setFloat(4, _direction._uniform)
-      ..setFloat(5, axis)
-      ..setFloat(6, originPx.dx * s)
-      ..setFloat(7, originPx.dy * s)
-      ..setFloat(8, size.width * dpr * s)
-      ..setFloat(9, size.height * dpr * s)
-      ..setFloat(10, clip.bounds.left * s)
-      ..setFloat(11, clip.bounds.top * s)
-      ..setFloat(12, clip.bounds.right * s)
-      ..setFloat(13, clip.bounds.bottom * s)
-      ..setFloat(14, clip.cornerRect.left * s)
-      ..setFloat(15, clip.cornerRect.top * s)
-      ..setFloat(16, clip.cornerRect.right * s)
-      ..setFloat(17, clip.cornerRect.bottom * s)
-      ..setFloat(18, clip.zoneTL * s)
-      ..setFloat(19, clip.zoneTR * s)
-      ..setFloat(20, clip.zoneBR * s)
-      ..setFloat(21, clip.zoneBL * s)
-      ..setFloat(22, clip.expTL)
-      ..setFloat(23, clip.expTR)
-      ..setFloat(24, clip.expBR)
-      ..setFloat(25, clip.expBL);
+  /// The passes of the blur as one filter.
+  ui.ImageFilter _blurFilter(_Placement placement) {
+    final reads = placement.reads;
+    final linear = probeShaderFilterQuality(_shaders.first);
+    ui.ImageFilter? filter;
+    for (final pass in progressiveBlurPasses(
+      sigma: placement.sigma,
+      split: placement.split,
+    )) {
+      final uniforms = progressiveBlurUniforms(
+        pass: pass,
+        strip: placement.strip,
+        layer: placement.layer,
+        sigma: placement.sigma,
+        falloff: _falloff,
+        direction: _direction,
+        split: placement.split,
+        linear: linear,
+        box: reads.bounds,
+        cornerRect: reads.cornerRect,
+        cornerZones: [reads.zoneTL, reads.zoneTR, reads.zoneBR, reads.zoneBL],
+        cornerExponents: [reads.expTL, reads.expTR, reads.expBR, reads.expBL],
+      );
+      final shader = _shaders[pass];
+      for (var i = 0; i < uniforms.length; i++) {
+        shader.setFloat(2 + i, uniforms[i]);
+      }
+      // The taps sit between pixels, so they need linear filtering.
+      final outer = createShaderImageFilter(
+        shader,
+        filterQuality: ui.FilterQuality.low,
+      );
+      filter = filter == null
+          ? outer
+          : ui.ImageFilter.compose(outer: outer, inner: filter);
+    }
+    return filter!;
   }
 
-  /// What `progressive_blur.frag` takes on top of
-  /// [_configure].
-  void _configureHalfResolution(
-    ui.FragmentShader shader, {
-    double scale = 1,
-    Offset limit = const Offset(_kUnboundedClipPx, _kUnboundedClipPx),
-    Offset passSizePx = const Offset(_kUnboundedClipPx, _kUnboundedClipPx),
-    bool pairTaps = true,
-  }) {
-    final s = scale;
-    shader
-      ..setFloat(26, limit.dx * s)
-      ..setFloat(27, limit.dy * s)
-      ..setFloat(28, s < 1 ? _kHalfResolutionVariancePx * s * s : 0)
-      ..setFloat(29, s)
-      ..setFloat(30, passSizePx.dx * s)
-      ..setFloat(31, passSizePx.dy * s)
-      ..setFloat(32, pairTaps ? 1 : 0);
+  /// A filter that changes nothing: without anything to blur, the shader copies its
+  /// input.
+  ///
+  /// Impeller draws equal filters with the same [BackdropKey] straight into the page,
+  /// without the layer that the passes need. So every strip has a filter that differs
+  /// from the others in a uniform that doesn't matter here.
+  ui.ImageFilter _copyFilter() {
+    final shader = _shaders[_kCopy];
+    for (var i = 0; i < 33; i++) {
+      shader.setFloat(2 + i, i == 0 ? _mark : 0);
+    }
+    return createShaderImageFilter(shader);
+  }
+
+  final double _mark = (++_marks % 65536).toDouble();
+  static int _marks = 0;
+
+  /// The clip for the strip's own layer.
+  ///
+  /// Only the strip is drawn, but the layer has to be larger. The engine makes a layer
+  /// as large as the bounds of its clip, so a speck at the far end does it. The speck
+  /// itself is too small to hit one of the points at which pixels are sampled.
+  Path _layerClip(_Placement placement, Offset offset) {
+    final layer = placement.layerClip.shift(offset);
+    final speck = placement.layerClip.size * 1e-6;
+    final corner = switch (_direction) {
+      ProgressiveBlurDirection.topToBottom ||
+      ProgressiveBlurDirection.leftToRight =>
+        layer.bottomRight - Offset(speck.width, speck.height),
+      ProgressiveBlurDirection.bottomToTop ||
+      ProgressiveBlurDirection.rightToLeft =>
+        layer.topLeft,
+    };
+    return Path()
+      ..addRect(placement.stripClip.shift(offset))
+      ..addRect(corner & speck);
   }
 }
 // coverage:ignore-end

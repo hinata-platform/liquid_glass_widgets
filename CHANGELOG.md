@@ -1,3 +1,13 @@
+# Unreleased
+
+## Performance
+
+- **Exact `ProgressiveBlur` at full resolution:** `ProgressiveBlur` (and `GlassScrollEdgeStyle.blur`) is now the exact gaussian at full resolution, for the GPU time of the former half-resolution blur. Text, separators, and borders no longer shimmer or show through as a faint grid while they scroll under a bar.
+
+## Bug Fixes
+
+- **`ProgressiveBlur` in motion:** The blur follows route transitions and other moving ancestors in the same frame instead of one frame later, and it scales along with a page that is pushed back or zoomed. It is also in the right place in images of a part of a page (`RenderRepaintBoundary.toImage`).
+
 # 1.32.1
 
 Calibrates iOS 27 regular and clear rim refraction and iOS 26 clarity, dome refraction, and tone against live UIKit, removes a redundant Dark Mode backdrop pass, fixes `GlassAdaptiveScope` recovery after display refresh-rate changes, and fixes `GlassTextMagnifier` builds on Flutter forks that extend `TargetPlatform`.

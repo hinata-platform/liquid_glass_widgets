@@ -3,63 +3,80 @@
 // found in the LICENSE file. In this package, that license is reproduced in
 // THIRD_PARTY_NOTICES (section 3).
 
-// Separable gaussian blur whose radius follows a gradient, for
-// _RenderProgressiveBlur.paint in progressive_blur.dart:
+// An exact gaussian whose radius follows a gradient: strong at one edge, easing
+// to sharp at the other. _RenderProgressiveBlur in progressive_blur.dart runs it
+// in up to four passes that are composed into one image filter: 0 and 1 blur
+// along the gradient, 2 and 3 across it.
 //
-//   - uAxis 0, then 1: the two single-axis passes. They blur a whole strip at
-//     full resolution, or the strong part of a strip on a half-resolution copy
-//     of the backdrop. Lengths are texels of the input, and uTexelsPerPx says
-//     how many of them make a device pixel.
-//   - uAxis 2: one pass at full resolution that blurs both axes at once, for
-//     the sharp end of a strip whose strong part runs at half resolution.
+// WHY ALONG THE GRADIENT FIRST. Along a line across the gradient the radius stays
+// the same, so everything that the passes across it read was blurred with the
+// radius of the pixel they compute, and that pixel gets a round gaussian. The
+// other way around, they would mix lines that were blurred with different radii.
 //
-// With pair taps (uPairTaps 1, used at half resolution) no tap skips a texel:
-// a tap either reads one texel or sits between two and reads both, which
-// takes linear filtering. A strip at full resolution keeps the taps it always
-// had, up to two texels apart.
+// WHY TWO PASSES PER AXIS. A gaussian reads three sigma to each side, which is
+// more than 300 pixels for a sigma of 54. Once the picture is a little blurred, it
+// doesn't need every one of them. So the first pass of an axis blurs a little, and
+// the second one reads every n-th pixel of that. The little blur is a B-spline
+// with its knots n pixels apart. A grid of every n-th pixel lets the frequencies
+// 1/n, 2/n, ... show through, and those are the ones that this B-spline removes.
 //
-// The blur radius follows a gradient (strong at one edge, easing to sharp at the
-// other). The bound texture is the whole backdrop (screen), so the gradient is
-// normalised over the widget's own device-pixel rectangle passed from Dart.
+// All positions are in device pixels of the layer that the passes work on, see
+// progressiveBlurLayer() in progressive_blur.dart.
 
 #include <flutter/runtime_effect.glsl>
 #include "gles_compat.glsl"
 
-uniform vec2 uSize;          // 0,1    bound-texture size, device px (engine)
-uniform float uMaxSigma;     // 2      sigma at the strong edge, device px
+uniform vec2 uSize;          // 0,1    size of the input (engine)
+uniform float uMaxSigma;     // 2      sigma at the strong edge
 uniform float uFalloff;      // 3      gradient gamma
 uniform float uDirection;    // 4      strong edge: 0 top,1 bottom,2 left,3 right
-uniform float uAxis;         // 5      blur axis: 0 = X (horizontal), 1 = Y (vertical), 2 = both at once
-uniform vec2 uRegionOriginPx;// 6,7    region top-left, device px
-uniform vec2 uRegionSizePx;  // 8,9    region size, device px
-uniform vec4 uClipBoundsPx;  // 10..13 enclosing clip rect (l,t,r,b), device px
-uniform vec4 uCornerRectPx;  // 14..17 enclosing rounded clip rect (l,t,r,b), device px
-uniform vec4 uCornerZonePx;  // 18..21 Lamé corner zone (tl,tr,br,bl), device px
-uniform vec4 uCornerExp;     // 22..25 Lamé corner exponent (tl,tr,br,bl)
-uniform vec2 uContentMaxPx;  // 26,27  texels from here on are not whole content
-uniform float uSigmaLoss;    // 28     variance the resampling already adds, texels²
-uniform float uTexelsPerPx;  // 29     1, or 0.5 on the half-resolution copy
-uniform vec2 uPassEndPx;     // 30,31  size of the pass, in texels
-uniform float uPairTaps;     // 32     1: a wide blur reads two texels per tap (needs linear filtering)
-uniform sampler2D uTexture;  //        input (backdrop for pass 1, pass-1 out for pass 2)
+uniform float uPass;         // 5      0 to 3, see above
+uniform vec2 uLayerSizePx;   // 6,7    the size that the layer should have
+uniform vec2 uRegionOriginPx;// 8,9    region top-left
+uniform vec2 uRegionSizePx;  // 10,11  region size
+uniform float uSplitPx;      // 12     two passes along the gradient up to here, from
+                             //        the strong edge. Past that, the radius is so
+                             //        small that one is enough. 0 for one pass.
+uniform float uStoredPx;     // 13     how far away from its place the first pass
+                             //        stores the lines past the split, see main()
+uniform float uTapPx;        // 14     pixels a tap reads: 2 with linear filtering,
+                             //        else 1
+uniform vec4 uWorkPx;        // 15..18 the pixels that this pass has to blur (l,t,r,b)
+uniform vec4 uBoxPx;         // 19..22 the pixels that it may read (l,t,r,b)
+uniform vec4 uCornerRectPx;  // 23..26 enclosing rounded clip rect (l,t,r,b)
+uniform vec4 uCornerZonePx;  // 27..30 Lamé corner zone (tl,tr,br,bl)
+uniform vec4 uCornerExp;     // 31..34 Lamé corner exponent (tl,tr,br,bl)
+uniform sampler2D uTexture;  //        input (the backdrop, or the previous pass)
 
 out vec4 fragColor;
 
-// Taps cover ±3σ on each side. A tap reads one texel, or the two texels it
-// sits between, so the taps are kMaxStride texels apart at most and no texel
-// is skipped. Only a reach of more than kMaxTaps * kMaxStride texels (a sigma
-// above 85 texels) widens the stride past kMaxStride.
-const int kMaxTaps = 128;
-const float kMaxStride = 2.0;
+// How far a gaussian reads, in sigma.
+const float kReach = 3.0;
 
-// Inward margin (device px) on interior clip edges and curved corners so
-// anti-aliased boundary texels and bilinear filter taps never pull exterior
-// backdrop colours (e.g. a modal barrier scrim or sheet drop shadow) inside.
-const float kEdgeAaInsetPx = 1.5;
+// Along the gradient, the second pass reads every 12th pixel. The B-spline of the
+// first one is quadratic, so its sigma is half of that.
+const float kAlongStride = 12.0;
+const float kAlongVariance = 36.0;
+
+// Most taps to either side of a pixel in one pass.
+const int kMaxTaps = 128;
+
+// Inward margin on curved corners so anti-aliased boundary texels and bilinear
+// filter taps never pull exterior backdrop colours (e.g. a modal barrier scrim or
+// sheet drop shadow) inside. The one on straight edges is part of uBoxPx.
 const float kCornerAaInsetPx = 2.5;
 
-// How far outside the strip, in texels, the blur is still computed.
-const float kOutsideMarginPx = 4.0;
+// All passes but the first one read the result of the one before, and Impeller
+// hands that over with this many transparent pixels around it (the default
+// `coverage_expansion` of `Contents::RenderToSnapshot`). So everything in it sits
+// one pixel further right and down than the uniforms say.
+const float kPassPadPx = 1.0;
+
+// Not every driver places a tap exactly. SwiftShader, which renders Flutter's
+// tests, rounds its position to 1/65536 of the size of the texture, and linear
+// filtering then blends in as much of the next pixel. So at the ends of a line, a
+// tap is moved away by a bit more than half a step.
+const float kTapRounding = 0.75 / 65536.0;
 
 // Inward edge inset along one axis for a Lamé corner of zone `z` (device px)
 // and exponent `n` (2.0 = circular RRect, ~3.26 = RSuperellipse), evaluated at
@@ -76,476 +93,231 @@ float cornerInset(float d, float z, float n) {
   return res;
 }
 
-// The vertical pass does not read the backdrop but the result of the
-// horizontal pass, and Impeller hands that over with this many transparent
-// pixels around it (the default `coverage_expansion` of
-// `Contents::RenderToSnapshot`). So in the vertical pass the texture is two
-// pixels larger than the backdrop, and everything in it sits one pixel further
-// right and down than the uniforms say.
-const float kPassPadPx = 1.0;
-
-// Where pixel (0, 0) of the pass sits in the texture. The vertical pass has
-// the border above in front of it. And when the backdrop layer is clipped, the
-// engine starts the half-size copy that far before the pass (it rasterises the
-// copy from the layer's own origin), which shows in the size of the texture.
-vec2 passOrigin() {
-  vec2 origin = vec2(abs(uAxis - 1.0) < 0.5 ? kPassPadPx : 0.0);
-  if (uTexelsPerPx < 1.0) {
-    origin += max(uSize - 2.0 * origin - ceil(uPassEndPx), vec2(0.0));
-  }
-  return origin;
-}
-
-// Convert top-down pass-relative device pixels to sampling UV. Pre-3.46 GLES
-// captured the backdrop y-flipped; 3.46+ stores it top-down like every other
-// backend. See gles_compat.glsl.
-vec2 pxToUv(vec2 px) {
-  vec2 uv = (px + passOrigin()) / uSize;
-#ifdef LGR_GLES_FLIP_SAMPLE_Y
-  uv.y = 1.0 - uv.y;
-#endif
-  return uv;
-}
-
-// Most taps to either side of the fragment, per axis, when both axes are
-// blurred at once: enough for three sigma of the largest sigma that is drawn
-// this way (see _kHalfResolutionSigmaPx in progressive_blur.dart).
-const int kMaxPairs = 7;
-
-// Limits along x for taps on row `y`: the clip box, narrowed across the
-// corners of the enclosing rounded clip.
-vec2 rowLimits(float y, vec2 safeMin, vec2 safeMax, float cornerAaInset) {
-  float dTop = y - uCornerRectPx.y;
-  float dBot = uCornerRectPx.w - y;
-  float inL = max(cornerInset(dTop, uCornerZonePx.x, uCornerExp.x),
-                  cornerInset(dBot, uCornerZonePx.w, uCornerExp.w));
-  float inR = max(cornerInset(dTop, uCornerZonePx.y, uCornerExp.y),
-                  cornerInset(dBot, uCornerZonePx.z, uCornerExp.z));
-  vec2 limits = vec2(safeMin.x, safeMax.x);
-  if (inL > 0.0) {
-    limits.x = max(limits.x, uCornerRectPx.x + inL + cornerAaInset);
-  }
-  if (inR > 0.0) {
-    limits.y = min(limits.y, uCornerRectPx.z - inR - cornerAaInset);
-  }
-  return limits;
-}
-
-// The same along y, for taps in column `x`.
-vec2 columnLimits(float x, vec2 safeMin, vec2 safeMax, float cornerAaInset) {
-  float dLeft = x - uCornerRectPx.x;
-  float dRight = uCornerRectPx.z - x;
-  float inT = max(cornerInset(dLeft, uCornerZonePx.x, uCornerExp.x),
-                  cornerInset(dRight, uCornerZonePx.y, uCornerExp.y));
-  float inB = max(cornerInset(dLeft, uCornerZonePx.w, uCornerExp.w),
-                  cornerInset(dRight, uCornerZonePx.z, uCornerExp.z));
-  vec2 limits = vec2(safeMin.y, safeMax.y);
-  if (inT > 0.0) {
-    limits.x = max(limits.x, uCornerRectPx.y + inT + cornerAaInset);
-  }
-  if (inB > 0.0) {
-    limits.y = min(limits.y, uCornerRectPx.w - inB - cornerAaInset);
-  }
-  return limits;
-}
-
-// The gaussian over both axes in one pass, for the small sigmas at the sharp
-// end of a strip. Drawn straight into the layer, it needs no pass of its own,
-// and a pass costs more than these few taps: the engine runs each one over
-// the whole backdrop.
+// The part of a row or column that may be read, from one end to the other. `across`
+// says which one it is, and `layer` where the layer begins and ends.
 //
-// Besides the fragment's own row and column, every tap reads two rows and two
-// columns at once. It sits between them where linear filtering weighs them as
-// the gaussian does, so the result is the gaussian over every pixel, and a
-// pixel outside the limits simply drops out of its tap.
-vec4 blurBothAxes(vec2 fragPx, float sigma, vec2 safeMin, vec2 safeMax,
-                  float cornerAaInset, vec4 centerTap) {
-  float inv2s2 = 1.0 / (2.0 * sigma * sigma);
-  float pairs = min(ceil(1.5 * sigma), float(kMaxPairs));
-  float g1 = exp(-inv2s2);
-  float g2 = g1 * g1;
-  bool corners = max(max(uCornerZonePx.x, uCornerZonePx.y),
-                     max(uCornerZonePx.z, uCornerZonePx.w)) > 0.5;
-  vec2 centre = floor(fragPx) + 0.5;
-  // pxToUv, with its constant parts taken out of the loops.
-  vec2 uvScale = 1.0 / uSize;
-  vec2 uvOrigin = passOrigin() * uvScale;
+// Taps stay inside any enclosing ancestor clip and this strip's own strong and
+// lateral edges, leaving the opposite sharp edge open so that scrolling content
+// just beyond a short blur zone still blends smoothly (#619).
+vec2 lineLimits(bool isColumn, float across, vec2 layer) {
+  vec2 limits = isColumn ? uBoxPx.yw : uBoxPx.xz;
+  limits = vec2(max(limits.x, layer.x), min(limits.y, layer.y));
+
+  // Rounded corners cut into the lines, the deeper the closer a line is to the
+  // edge. With the lines as x, the corners are (min x, min y), (max x, min y),
+  // (max x, max y) and (min x, max y).
+  vec4 rect = isColumn ? uCornerRectPx.yxwz : uCornerRectPx;
+  vec4 zone = isColumn ? uCornerZonePx.xwzy : uCornerZonePx;
+  vec4 bend = isColumn ? uCornerExp.xwzy : uCornerExp;
+  if (max(max(zone.x, zone.y), max(zone.z, zone.w)) > 0.5) {
+    float before = across - rect.y;
+    float after = rect.w - across;
+    float cutLow = max(cornerInset(before, zone.x, bend.x), cornerInset(after, zone.w, bend.w));
+    float cutHigh = max(cornerInset(before, zone.y, bend.y), cornerInset(after, zone.z, bend.z));
+    if (cutLow > 0.0) {
+      limits.x = max(limits.x, rect.x + cutLow + kCornerAaInsetPx);
+    }
+    if (cutHigh > 0.0) {
+      limits.y = min(limits.y, rect.z - cutHigh - kCornerAaInsetPx);
+    }
+  }
+
+  // A line of only a few pixels leaves one of them.
+  float centre = 0.5 * (limits.x + limits.y);
+  return vec2(min(limits.x, centre - 0.5), max(limits.y, centre + 0.5));
+}
+
+// Reads two places on the line that starts at `line` and runs along `axis`, both in
+// texture coordinates. The ends of the line work like mirrors, as they do for
+// `ImageFilter.blur` in a backdrop filter. That way, it doesn't matter that the blur
+// is split: the mirror image of a blurred line is the blurred mirror image. `edge`
+// is how close a tap may get to the ends.
+vec4 readBoth(vec2 at, vec2 line, vec2 axis, vec2 limits, float edge) {
+  at = limits.x + abs(at - limits.x);
+  at = limits.y - abs(limits.y - at);
+  at = clamp(at, limits.x + edge, limits.y - edge);
+  return texture(uTexture, line + axis * at.x) + texture(uTexture, line + axis * at.y);
+}
+
+void main() {
+  bool vertical = uDirection < 1.5;
+  bool fromEnd = (uDirection > 0.5 && uDirection < 1.5) || uDirection > 2.5;
+  float pad = min(uPass, 1.0) * kPassPadPx;
+  vec2 backdrop = uSize - vec2(2.0 * pad);
+
+  // An image of a part of the page can have a pixel ratio of its own. Then the layer
+  // comes out smaller or larger than it should be, by the same factor in both
+  // directions. Everything below still counts in the pixels that Dart works with.
+  float scale = (backdrop.x + backdrop.y) / max(uLayerSizePx.x + uLayerSizePx.y, 1.0);
+  vec2 rounding = abs(backdrop - scale * uLayerSizePx);
+  vec2 change = abs(backdrop - uLayerSizePx);
+  if (max(rounding.x, rounding.y) > 2.0 || max(change.x, change.y) < 2.5) {
+    scale = 1.0;
+  }
+  backdrop /= scale;
+
+  // The layer is also smaller if something cuts it that Dart doesn't know of, such as
+  // the edge of that image. Then it is the side past the sharp edge that is missing,
+  // because that is the only one that reaches out of the strip.
+  vec2 missing = max(uLayerSizePx - backdrop, 0.0) * (vertical ? vec2(0.0, 1.0) : vec2(1.0, 0.0));
+  bool isCut = max(missing.x, missing.y) > 1.5 / scale;
+  float split = isCut ? 0.0 : uSplitPx;
+  vec2 begin = isCut && fromEnd ? missing : vec2(0.0);
+
+  vec2 fragPx = (FlutterFragCoord().xy - vec2(pad)) / scale + begin;
+  float edge = (0.5 + kTapRounding * max(uSize.x, uSize.y)) / scale;
+  vec2 inside = clamp(fragPx, begin + vec2(edge), begin + backdrop - vec2(edge));
+
+  // From pixels to texture coordinates. Pre-3.46 GLES captured the backdrop
+  // y-flipped; 3.46+ stores it top-down like every other backend. See
+  // gles_compat.glsl.
+  vec2 uvScale = scale / uSize;
+  vec2 uvOrigin = pad / uSize - begin * uvScale;
 #ifdef LGR_GLES_FLIP_SAMPLE_Y
   uvOrigin.y = 1.0 - uvOrigin.y;
   uvScale.y = -uvScale.y;
 #endif
-  // The rows this column may read. They are the same for every tap.
-  vec2 rows = corners
-      ? columnLimits(centre.x, safeMin, safeMax, cornerAaInset)
-      : vec2(safeMin.y, safeMax.y);
-  vec4 acc = vec4(0.0);
-  float wsum = 0.0;
-  for (int jj = 0; jj <= 2 * kMaxPairs; jj++) {
-    float j = float(jj) - pairs;
-    if (j > pairs) {
-      break;
+
+  vec4 color = texture(uTexture, uvOrigin + inside * uvScale);
+
+  // Where a pass has nothing to blur, it copies its input.
+  //
+  // main() has a single exit: early returns next to texture samplers can break
+  // shader compilation on Windows (see flutter/flutter#190809).
+  if (fragPx.x > uWorkPx.x && fragPx.y > uWorkPx.y && fragPx.x < uWorkPx.z && fragPx.y < uWorkPx.w) {
+    float depth = vertical ? uRegionSizePx.y : uRegionSizePx.x;
+    float along = vertical ? fragPx.y - uRegionOriginPx.y : fragPx.x - uRegionOriginPx.x;
+    along = fromEnd ? depth - along : along;  // from the strong edge
+
+    // The line of pixels that this pass reads, and where this pixel is on it. The
+    // pixel itself can lie outside the limits, in the anti-aliased fringe of a clip.
+    // Then it gets the colour of the closest one inside.
+    bool alongPass = uPass < 1.5;
+    bool isColumn = alongPass == vertical;
+    vec2 line = uvOrigin + (isColumn ? vec2(inside.x, 0.0) : vec2(0.0, inside.y)) * uvScale;
+    vec2 axis = isColumn ? vec2(0.0, uvScale.y) : vec2(uvScale.x, 0.0);
+    vec2 layer = isColumn ? vec2(begin.y, begin.y + backdrop.y) : vec2(begin.x, begin.x + backdrop.x);
+    vec2 limits = lineLimits(isColumn, isColumn ? fragPx.x : fragPx.y, layer);
+    float towardsSharp = alongPass && fromEnd ? -1.0 : 1.0;
+    float own = isColumn ? fragPx.y : fragPx.x;
+
+    // The second pass along the gradient also needs the little blur of lines past
+    // the split, where the first pass does a whole blur, which is smaller. So these
+    // lines are stored a second time, next to the region, past its sharp edge.
+    // Nothing is ever shown there.
+    bool isStored = uPass < 0.5 && split > 0.0 && along > depth + 1.0;
+    own -= isStored ? towardsSharp * uStoredPx : 0.0;
+    float at = clamp(own, limits.x + edge, limits.y - edge);
+    if (isStored || at != own) {
+      color = texture(uTexture, line + axis * at);
     }
-    // Rows of this tap: the fragment's own, or two further out.
-    float side = sign(j);
-    float da = 2.0 * abs(j) - 1.0;
-    float ya = centre.y + side * da;
-    float yb = ya + side;
-    float wa = exp(-da * da * inv2s2);
-    float wb = exp(-(da + 1.0) * (da + 1.0) * inv2s2);
-    if (j == 0.0) {
-      ya = centre.y;
-      yb = centre.y;
-      wa = 1.0;
-      wb = 0.0;
-    }
-    wa *= step(rows.x, ya) * step(ya, rows.y);
-    wb *= step(rows.x, yb) * step(yb, rows.y);
-    float wy = wa + wb;
-    if (wy > 0.0) {
-      float py = (ya * wa + yb * wb) / wy;
-      vec2 limits = corners
-          ? rowLimits(py, safeMin, safeMax, cornerAaInset)
-          : vec2(safeMin.x, safeMax.x);
-      float w0 = wy * step(limits.x, centre.x) * step(centre.x, limits.y);
-      if (w0 > 0.0) {
-        acc += texture(uTexture, uvOrigin + vec2(centre.x, py) * uvScale) * w0;
-        wsum += w0;
+
+    // Both axes work the same way: a first pass that blurs a little, and a second one
+    // that reads every n-th pixel. Where the blur is weak, the first pass does it all,
+    // and the second one copies.
+    bool isFirst = uPass < 0.5 || (uPass > 1.5 && uPass < 2.5);
+    float sigma = uMaxSigma * pow(max(1.0 - clamp(along / depth, 0.0, 1.0), 1e-5), uFalloff);
+    float weights = 1.0;
+
+    // Across the gradient, a third of the sigma is close enough for the gaussian. For a
+    // large one, n is smaller than that, so that both passes take about as many taps.
+    // Below a sigma of 7.5, one pass is enough.
+    float n = alongPass ? kAlongStride : floor(min(sigma / 3.0, 2.45 * sqrt(sigma)) + 0.5);
+    bool isSplit = alongPass ? split > 0.0 && (isStored || along <= split) : n > 2.5;
+
+    if (isFirst && isSplit && alongPass) {
+      // Every pixel, with the weights of a quadratic B-spline whose knots are 12
+      // pixels apart.
+      color *= 0.0625;
+      if (uTapPx > 1.5) {
+        // As below, a tap reads two pixels.
+#define TAP(offset, weight) \
+  color += weight * readBoth(at + vec2(-offset, offset), line, axis, limits, edge);
+        TAP(1.4928910, 0.1221065)
+        TAP(3.4816754, 0.1105324)
+        TAP(5.4645161, 0.0896991)
+        TAP(7.4524887, 0.0639468)
+        TAP(9.4413793, 0.0419560)
+        TAP(11.4235294, 0.0245949)
+        TAP(13.3902439, 0.0118634)
+        TAP(15.3076923, 0.0037616)
+        TAP(17.0000000, 0.0002894)
+#undef TAP
+      } else {
+        for (int i = 1; i <= 17; i++) {
+          float knots = float(i) / kAlongStride;
+          float weight = knots < 0.5 ? 0.75 - knots * knots : 0.5 * (1.5 - knots) * (1.5 - knots);
+          color += weight / kAlongStride *
+                   readBoth(at + float(i) * vec2(-1.0, 1.0), line, axis, limits, edge);
+        }
       }
-      // Columns outwards, with the multiply recurrence of the single-axis
-      // passes (see below).
-      float w = 1.0;
-      float g = g1;
-      for (int i = 1; i <= kMaxPairs; i++) {
-        if (float(i) > pairs) {
+    } else if (isFirst && isSplit) {
+      // Every pixel, with the weights of a linear B-spline, which is a triangle.
+      float taps = ceil((n - 1.0) / uTapPx);
+      for (int i = 1; i <= kMaxTaps; i++) {
+        if (float(i) > taps) {
           break;
         }
-        float d = 2.0 * float(i) - 1.0;
-        w *= g;
-        g *= g2;
-        float ua = w;
-        w *= g;
-        g *= g2;
-        float ub = w;
-        float pa = ua * step(centre.x + d, limits.y);
-        float pb = ub * step(centre.x + d + 1.0, limits.y);
-        float ma = ua * step(limits.x, centre.x - d);
-        float mb = ub * step(limits.x, centre.x - d - 1.0);
-        // Both sides start inside the lower and the upper limit only if the
-        // fragment itself does, so each is tested against both.
-        pa *= step(limits.x, centre.x + d);
-        pb *= step(limits.x, centre.x + d + 1.0);
-        ma *= step(centre.x - d, limits.y);
-        mb *= step(centre.x - d - 1.0, limits.y);
-        float wp = pa + pb;
-        float wm = ma + mb;
-        if (wp > 0.0) {
-          float px = centre.x + d + pb / wp;
-          acc += texture(uTexture, uvOrigin + vec2(px, py) * uvScale) * (wp * wy);
-          wsum += wp * wy;
+        float closer = uTapPx * float(i - 1) + 1.0;
+        vec2 pair = max(1.0 - vec2(closer, closer + 1.0) / n, 0.0);
+        pair.y *= uTapPx - 1.0;
+        float weight = pair.x + pair.y;
+        float offset = closer + pair.y / weight;
+        color += weight * readBoth(at + vec2(-offset, offset), line, axis, limits, edge);
+        weights += 2.0 * weight;
+      }
+    } else if (isSplit) {
+      // Every n-th pixel, with the weights of the gaussian that is still missing. The
+      // variances of both passes add up to the one of the whole blur.
+      float variance = sigma * sigma - (alongPass ? kAlongVariance : (n * n - 1.0) / 6.0);
+      float taps = min(ceil(kReach * sqrt(variance) / n), float(kMaxTaps));
+      float ratio = exp(-0.5 * n * n / variance);
+      float ratioStep = ratio * ratio;
+      float weight = 1.0;
+      float toSplit = alongPass ? (split - along) / n : float(kMaxTaps);
+      for (int i = 1; i <= kMaxTaps; i++) {
+        if (float(i) > taps) {
+          break;
         }
-        if (wm > 0.0) {
-          float px = centre.x - d - mb / wm;
-          acc += texture(uTexture, uvOrigin + vec2(px, py) * uvScale) * (wm * wy);
-          wsum += wm * wy;
+        weight *= ratio;
+        ratio *= ratioStep;
+        float offset = float(i) * n;
+        vec2 offsets = vec2(-offset, float(i) > toSplit ? offset + uStoredPx : offset);
+        color += weight * readBoth(at + offsets * towardsSharp, line, axis, limits, edge);
+        weights += 2.0 * weight;
+      }
+    } else if (isFirst && sigma > 0.25) {
+      // Every pixel, with the weights of the whole gaussian. A tap sits between two
+      // pixels, where linear filtering weighs them the way the gaussian does. Below
+      // this sigma, the neighbours weigh less than a level of 8-bit colour.
+      //
+      // The weight of a pixel n pixels away is exp(-n² / 2σ²). From one pixel to the
+      // next it changes by a ratio, which itself changes by a constant ratio. That
+      // takes two multiplies per pixel instead of one exp(), which costs several times
+      // as much on mobile GPUs.
+      float taps = min(ceil(kReach * sigma / uTapPx), float(kMaxTaps));
+      float ratio = exp(-0.5 / (sigma * sigma));
+      float ratioStep = ratio * ratio;
+      float weight = 1.0;
+      for (int i = 1; i <= kMaxTaps; i++) {
+        if (float(i) > taps) {
+          break;
         }
+        weight *= ratio;
+        ratio *= ratioStep;
+        float both = weight;
+        float offset = uTapPx * float(i - 1) + 1.0;
+        if (uTapPx > 1.5) {
+          weight *= ratio;
+          ratio *= ratioStep;
+          both += weight;
+          offset += weight / both;
+        }
+        color += both * readBoth(at + vec2(-offset, offset), line, axis, limits, edge);
+        weights += 2.0 * both;
       }
     }
+    color /= weights;
   }
-  return (wsum > 0.0) ? (acc / wsum) : centerTap;
-}
-
-void main() {
-  // Backdrop pixels, as the uniforms count them, and the backdrop's size.
-  float pad = abs(uAxis - 1.0) < 0.5 ? kPassPadPx : 0.0;
-  vec2 origin = passOrigin();
-  vec2 fragPx = FlutterFragCoord().xy - origin;
-  vec2 passSize = uSize - origin - vec2(pad);
-  // Fragments in the border repeat the edge, so that scaling the result up
-  // does not blend the border in.
-  fragPx = clamp(fragPx, vec2(0.5), passSize - vec2(0.5));
-
-  // Gradient sigma from the fragment's position within the region.
-  vec2 rn = clamp(
-      (fragPx - uRegionOriginPx) / max(uRegionSizePx, vec2(1.0)), 0.0, 1.0);
-  float g;
-  if (uDirection < 0.5)      g = rn.y;        // strong TOP
-  else if (uDirection < 1.5) g = 1.0 - rn.y;  // strong BOTTOM
-  else if (uDirection < 2.5) g = rn.x;        // strong LEFT
-  else                       g = 1.0 - rn.x;  // strong RIGHT
-  float sigma = uMaxSigma * pow(max(1.0 - g, 1e-5), uFalloff);
-  // The engine runs the pass over the whole backdrop, and past the strong edge
-  // and the lateral ones the clamped gradient above would blur all of it at
-  // full strength. Nothing out there is shown, and no tap of the strip reads it
-  // (see boxMin and boxMax below), so it stays as it is. Only the texels next
-  // to the edge, which scaling the result up can blend in, are still blurred.
-  vec2 beyond = max(uRegionOriginPx - fragPx,
-                    fragPx - uRegionOriginPx - uRegionSizePx);
-  if (max(beyond.x, beyond.y) > kOutsideMarginPx) {
-    sigma = 0.0;
-  }
-  // Hoist centre tap before the sigma branch so both paths share it and main()
-  // has a single exit point (multiple returns alongside samplers can fail
-  // Windows HLSL/FXC compilation; see flutter/flutter#190809).
-  vec4 centerTap = texture(uTexture, clamp(pxToUv(fragPx), 0.0, 1.0));
-
-  if (sigma < 0.5) {
-    fragColor = centerTap;
-  } else {
-    sigma = sqrt(max(sigma * sigma - uSigmaLoss, 0.0625));
-    float reach = 3.0 * sigma;
-    // Up to 24 texels of reach every texel gets its own tap. Past that the
-    // taps move apart, up to kMaxStride texels. With pair taps each of them
-    // sits between two texels and reads both, so no texel is skipped; that
-    // takes linear filtering. Without pair taps they sit up to two texels
-    // apart, as this blur always did at full resolution.
-    bool pairs = reach > 24.0 && uPairTaps > 0.5;
-    float stride = pairs ? kMaxStride : clamp(reach / 24.0, 1.0, kMaxStride);
-    float taps = min(ceil(reach / stride), float(kMaxTaps));
-    stride = max(stride, reach / taps); // texels between taps
-
-    // Clamp samples to the bound texture, any enclosing ancestor clip rect,
-    // and this strip's own strong and lateral edges — leaving the opposite
-    // sharp edge open so scrolling content just beyond a short blur zone still
-    // blends smoothly inside the same container (#619).
-    vec2 regMin = uRegionOriginPx;
-    vec2 regMax = uRegionOriginPx + uRegionSizePx;
-    vec2 boxMin = uClipBoundsPx.xy;
-    vec2 boxMax = uClipBoundsPx.zw;
-    if (uDirection < 0.5) {
-      boxMin = max(boxMin, regMin);
-      boxMax.x = min(boxMax.x, regMax.x);
-    } else if (uDirection < 1.5) {
-      boxMin.x = max(boxMin.x, regMin.x);
-      boxMax = min(boxMax, regMax);
-    } else if (uDirection < 2.5) {
-      boxMin = max(boxMin, regMin);
-      boxMax.y = min(boxMax.y, regMax.y);
-    } else {
-      boxMin.y = max(boxMin.y, regMin.y);
-      boxMax = min(boxMax, regMax);
-    }
-
-    // Also inset edges adjacent to a rounded corner even when the clip edge
-    // coincides with the pass boundary (e.g. inside a sheet's BackdropFilter
-    // pass), because the corner's G2 superellipse shoulder begins anti-aliasing
-    // on row/column 0 across the full corner zone (#619).
-    bool roundL = (uCornerZonePx.x > 0.5) || (uCornerZonePx.w > 0.5);
-    bool roundT = (uCornerZonePx.x > 0.5) || (uCornerZonePx.y > 0.5);
-    bool roundR = (uCornerZonePx.y > 0.5) || (uCornerZonePx.z > 0.5);
-    bool roundB = (uCornerZonePx.z > 0.5) || (uCornerZonePx.w > 0.5);
-    // The margins are device pixels. On the half-resolution copy a tap also
-    // has to stay clear of the texel that holds the last of them.
-    float half_ = 0.5 * uTexelsPerPx;
-    float edgeInset = kEdgeAaInsetPx * uTexelsPerPx + (1.0 - uTexelsPerPx);
-    float cornerAaInset = kCornerAaInsetPx * uTexelsPerPx + (1.0 - uTexelsPerPx);
-    float aaMinX = (boxMin.x > half_ || roundL) ? edgeInset : 0.0;
-    float aaMinY = (boxMin.y > half_ || roundT) ? edgeInset : 0.0;
-    vec2 passEnd = min(passSize, uPassEndPx);
-    float aaMaxX = (boxMax.x < passEnd.x - half_ || roundR) ? edgeInset : 0.0;
-    float aaMaxY = (boxMax.y < passEnd.y - half_ || roundB) ? edgeInset : 0.0;
-    vec2 safeMin = max(vec2(0.0), boxMin + vec2(aaMinX, aaMinY));
-    vec2 safeMax = min(passSize, boxMax - vec2(aaMaxX, aaMaxY));
-    safeMax = min(safeMax, uContentMaxPx);
-
-    if (uAxis > 1.5) {
-      fragColor = blurBothAxes(fragPx, sigma, safeMin, safeMax, cornerAaInset,
-                               centerTap);
-    } else {
-      // Narrow the 1-D sample chord across the enclosing rounded clip's corners.
-      // Because the separable pass is axis-aligned and rounded rectangles /
-      // superellipses are convex, computing [minCoord, maxCoord] once before the
-      // loop keeps both passes strictly inside the clip with zero extra inner-loop
-      // math or offscreen saveLayers.
-      // At half resolution, scaling the result up blends the texel next to a
-      // clip edge into the last pixels inside it. A pass does not look across
-      // its own axis, so such a texel would carry whatever lies outside the
-      // clip; it repeats the nearest line inside instead.
-      vec2 linePx = fragPx;
-      if (uTexelsPerPx < 1.0) {
-        vec2 lineMin = ceil(safeMin - 0.5) + 0.5;
-        vec2 lineMax = floor(safeMax + 0.5) - 0.5;
-        if (lineMax.x >= lineMin.x && lineMax.y >= lineMin.y) {
-          linePx = clamp(fragPx, lineMin, lineMax);
-        }
-      }
-
-      float minCoord;
-      float maxCoord;
-      float fragCoord;
-      vec2 axisPx;
-      if (uAxis < 0.5) {
-        float dTop = linePx.y - uCornerRectPx.y;
-        float dBot = uCornerRectPx.w - linePx.y;
-        float inL = max(cornerInset(dTop, uCornerZonePx.x, uCornerExp.x),
-                        cornerInset(dBot, uCornerZonePx.w, uCornerExp.w));
-        float inR = max(cornerInset(dTop, uCornerZonePx.y, uCornerExp.y),
-                        cornerInset(dBot, uCornerZonePx.z, uCornerExp.z));
-        minCoord = safeMin.x;
-        maxCoord = safeMax.x;
-        if (inL > 0.0) {
-          minCoord = max(minCoord, uCornerRectPx.x + inL + cornerAaInset);
-        }
-        if (inR > 0.0) {
-          maxCoord = min(maxCoord, uCornerRectPx.z - inR - cornerAaInset);
-        }
-        fragCoord = fragPx.x;
-        axisPx = vec2(1.0, 0.0);
-      } else {
-        float dLeft = linePx.x - uCornerRectPx.x;
-        float dRight = uCornerRectPx.z - linePx.x;
-        float inT = max(cornerInset(dLeft, uCornerZonePx.x, uCornerExp.x),
-                        cornerInset(dRight, uCornerZonePx.y, uCornerExp.y));
-        float inB = max(cornerInset(dLeft, uCornerZonePx.w, uCornerExp.w),
-                        cornerInset(dRight, uCornerZonePx.z, uCornerExp.z));
-        minCoord = safeMin.y;
-        maxCoord = safeMax.y;
-        if (inT > 0.0) {
-          minCoord = max(minCoord, uCornerRectPx.y + inT + cornerAaInset);
-        }
-        if (inB > 0.0) {
-          maxCoord = min(maxCoord, uCornerRectPx.w - inB - cornerAaInset);
-        }
-        fragCoord = fragPx.y;
-        axisPx = vec2(0.0, 1.0);
-      }
-
-      // Phase 3A (perf): Replace per-tap exp(-d²/2σ²) with a multiply recurrence.
-      //
-      // The IIR Gaussian trick: given w(i) = exp(-(i*stride)² * inv2s2),
-      //   g1 = exp(-stride² * inv2s2)   [ratio w(1)/w(0)]
-      //   g2 = g1 * g1                  [g2 = exp(-2*stride²*inv2s2)]
-      //
-      // Recurrence (per iteration):
-      //   w ← w * g1
-      //   g1 ← g1 * g2
-      //
-      // Proof: after k steps, g1 = exp(-(2k+1)*stride²*inv2s2), so
-      //   w = exp(-1*inv) * exp(-3*inv) * … * exp(-(2k-1)*inv)
-      //     = exp(-(1+3+…+(2k-1))*inv) = exp(-k²*stride²*inv2s2) = w(k). ✓
-      //
-      // Two multiplies per tap vs one exp() per tap. On Mali/Adreno/Apple GPU,
-      // exp() costs ~4–8× a multiply — this saves one transcendental call per tap.
-      //
-      // With pair taps the first tap sits half a texel off the fragment
-      // (`first`), so the two sides start from their own ratio; with first = 0
-      // both are the g1 above.
-      float first = pairs ? 0.5 : 0.0;
-      float inv2s2 = 1.0 / (2.0 * sigma * sigma);
-      float g0 = exp(-stride * stride * inv2s2);
-      float g2 = g0 * g0;
-      float skew = exp(-2.0 * first * stride * inv2s2);
-      float gp = g0 * skew;
-      float gm = g0 / skew;
-
-      // Limits for the taps. A pair tap must not mix in a texel beyond a limit:
-      // the limits become whole texels (those whose centre is inside), the read
-      // is clamped to half a texel inside them, and the tap loses `fade` of its
-      // weight per texel the clamp moved it. A pair tap right on a limit so
-      // reads the one texel inside and counts half. A single tap outside the
-      // limits is dropped (clamping would smear the edge pixel).
-      float lo = minCoord;
-      float hi = maxCoord;
-      float inset = 0.0;
-      float fade = 1e4;
-      if (pairs) {
-        lo = ceil(minCoord - 0.5);
-        hi = floor(maxCoord + 0.5);
-        inset = 0.5;
-        fade = 1.0;
-        if (uTexelsPerPx < 1.0) {
-          // One texel alone is half of what was a pair of pixel pairs, and a
-          // fine pattern can put all of its contrast between the two. A tap on
-          // a limit reads the first whole pair inside instead, at half weight.
-          inset = 1.0;
-          fade = 0.5;
-        }
-      }
-      float tapMin = lo + inset;
-      float tapMax = hi - inset;
-      if (tapMax < tapMin) {
-        taps = 0.0; // nothing inside the limits: keep the centre tap
-        fade = 1e4;
-        tapMin = -1e4;
-        tapMax = -1e4;
-      }
-      vec2 uvStep = axisPx / uSize;
-  #ifdef LGR_GLES_FLIP_SAMPLE_Y
-      uvStep.y = -uvStep.y;
-  #endif
-      vec2 uvBase = pxToUv(linePx * (vec2(1.0) - axisPx));
-
-
-      // Exclude the centre tap when the fragment itself lies in the narrow AA
-      // fringe outside the limits so interior taps fill the fringe cleanly
-      // (falling back to centerTap only if no tap reaches the interior).
-      float c0 = fragCoord + first;
-      float t0 = clamp(c0, tapMin, tapMax);
-      vec4 acc;
-      float wsum;
-      if (pairs) {
-        float ic = clamp(1.0 - abs(c0 - t0) * fade, 0.0, 1.0);
-        acc = texture(uTexture, uvBase + uvStep * t0) * ic;
-        wsum = ic;
-        float wp = 1.0; // multiplied by its ratio at the top of every iteration
-        float wm = 1.0;
-        for (int i = 1; i <= kMaxTaps; i++) {
-          if (float(i) > taps) {
-            break;
-          }
-          float d = float(i) * stride; // texels between this tap and the first
-          wp *= gp;
-          wm *= gm;
-          gp *= g2;
-          gm *= g2;
-          float cp = c0 + d;
-          float cm = c0 - d;
-          float tp = clamp(cp, tapMin, tapMax);
-          float tm = clamp(cm, tapMin, tapMax);
-          float ip = wp * clamp(1.0 - abs(cp - tp) * fade, 0.0, 1.0);
-          float im = wm * clamp(1.0 - abs(cm - tm) * fade, 0.0, 1.0);
-          acc += texture(uTexture, uvBase + uvStep * tp) * ip;
-          acc += texture(uTexture, uvBase + uvStep * tm) * im;
-          wsum += ip + im;
-        }
-      } else {
-        // One texel per tap, and a tap outside the limits is dropped. The
-        // work per tap counts about as much as the read itself, so this loop
-        // does without what the pair taps need.
-        float ic = step(tapMin, c0) * step(c0, tapMax);
-        vec4 centre = centerTap;
-        if (uTexelsPerPx < 1.0) {
-          centre = texture(uTexture, uvBase + uvStep * c0);
-        }
-        acc = centre * ic;
-        wsum = ic;
-        float w = 1.0;
-        float g1 = g0;
-        for (int i = 1; i <= kMaxTaps; i++) {
-          if (float(i) > taps) {
-            break;
-          }
-          float d = float(i) * stride;
-          w *= g1;
-          g1 *= g2;
-          float cp = c0 + d;
-          float cm = c0 - d;
-          float ip = w * step(tapMin, cp) * step(cp, tapMax);
-          float im = w * step(tapMin, cm) * step(cm, tapMax);
-          acc += texture(uTexture, uvBase + uvStep * cp) * ip;
-          acc += texture(uTexture, uvBase + uvStep * cm) * im;
-          wsum += ip + im;
-        }
-      }
-
-      // No tap inside the limits: the fragment lies outside the clip, further
-      // from it than the blur reaches, and keeps its own colour. At half
-      // resolution, scaling up blends such a texel into the pixels just inside
-      // the clip, so a texel that close takes the nearest colour inside instead.
-      vec4 alone = centerTap;
-      if (uTexelsPerPx < 1.0 && abs(c0 - t0) <= 3.0) {
-        alone = texture(uTexture, uvBase + uvStep * t0);
-      }
-      fragColor = (wsum > 0.0) ? (acc / wsum) : alone;
-    }
-  }
+  fragColor = color;
 }

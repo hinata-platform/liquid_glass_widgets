@@ -4,7 +4,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:liquid_glass_widgets/widgets/effects/progressive_blur.dart';
 
 const _size = 300.0;
 
@@ -24,21 +24,20 @@ class _Checkerboard extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-/// The engine runs every blur pass over the whole backdrop, whatever the size
-/// of the strip. A strip in the middle of the screen (a composer above the
-/// keyboard) has plenty of backdrop past its strong edge, where nothing of the
-/// blur is ever shown. The passes must leave it alone instead of blurring it at
-/// full strength.
+/// The engine runs every blur pass over the whole layer that the strip is in. A
+/// strip that has no layer of its own can have plenty of page around it, where
+/// nothing of the blur is ever shown. The passes must leave it alone instead of
+/// blurring it at full strength.
 ///
 /// Needs Impeller (`flutter test --enable-impeller`).
 void main() {
   final skip = !ui.ImageFilter.isShaderFilterSupported;
 
   for (final direction in ProgressiveBlurDirection.values) {
-    for (final axis in [0, 1]) {
+    for (final pass in [0, 2]) {
       testWidgets(
         'blurs nothing outside the strip, ${direction.name}, '
-        '${axis == 0 ? 'horizontal' : 'vertical'} pass',
+        '${pass == 0 ? 'along' : 'across'} the gradient',
         skip: skip,
         (tester) async {
           tester.view.devicePixelRatio = 1;
@@ -54,28 +53,18 @@ void main() {
           final shader = program.fragmentShader();
           addTearDown(shader.dispose);
           final uniforms = progressiveBlurUniforms(
-            origin: strip.topLeft,
-            size: strip.size,
-            devicePixelRatio: 1,
-            maxSigma: 20,
+            pass: pass,
+            strip: strip,
+            // Not known, so that the shader takes it as it is.
+            layer: Size.zero,
+            box: const Rect.fromLTWH(0, 0, _size, _size),
+            sigma: 20,
             falloff: 1.2,
             direction: direction,
-            axis: axis.toDouble(),
+            split: 0,
           );
           for (var i = 0; i < uniforms.length; i++) {
             shader.setFloat(2 + i, uniforms[i]);
-          }
-          const unbounded = 32768.0;
-          for (final (i, value) in const [
-            (26, unbounded),
-            (27, unbounded),
-            (28, 0.0),
-            (29, 1.0),
-            (30, unbounded),
-            (31, unbounded),
-            (32, 0.0),
-          ]) {
-            shader.setFloat(i, value);
           }
 
           Future<ByteData> capture({required bool filtered}) async {
@@ -105,9 +94,9 @@ void main() {
 
           final before = await capture(filtered: false);
           final after = await capture(filtered: true);
-          // The vertical pass expects the border the engine puts around the
-          // result of the horizontal one, and there is none here, so it reads
-          // one pixel off at the very edge.
+          // Across the gradient, the pass expects the border that the engine puts
+          // around the result of the one before. There is none here, so it reads one
+          // pixel off at the very edge.
           final outside = strip.inflate(8);
           var changed = 0;
           var blurred = 0;

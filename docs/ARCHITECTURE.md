@@ -39,7 +39,7 @@ Custom GLSL fragment programs executed directly on Impeller (Metal / Vulkan) and
 * **`liquid_glass_render.frag`**: Reads the geometry texture and applies CoreAnimation-calibrated luma-range face optics (`uFace` / `uFaceExtra`), directional `Lighten`/`Darken` `blurFill` frost blending, physical glass refraction, chromatic aberration (RGB channel dispersion), meniscus edge darkening, Rec. 709 saturation boost, and luma-bracketed specular tints.
 * **`lens_content_warp.frag`**: Low-tap (`≤ 25` taps/pixel) two-layer lifted indicator lens content refraction (used by `GlassTabBar` and `GlassSegmentedControl` via `IndicatorLensOptics`).
 * **`lightweight_glass.frag`** & **`interactive_indicator.frag`**: Single-pass `GlassQuality.standard` shaders for Skia, Web (CanvasKit/Wasm), Windows, Linux, and dense surfaces, mirroring CoreAnimation face optics and optional wallpaper refraction.
-* **`progressive_blur.frag`**: Multi-tap progressive variable gaussian blur for overlay backdrops.
+* **`progressive_blur.frag`**: Exact gaussian blur with a graduated radius for overlay backdrops, in up to four short passes.
 * **Cross-Platform Shader Portability**: Compiled with explicit `layout(location)` uniform bindings for Impeller and literal array index loop unrolling for strict Windows SkSL / SPIR-V / HLSL / Web Wasm compliance.
 
 > For the detailed CoreAnimation optical laws, compositing architecture, and planned follow-up specs, see [`IOS26_27_OPTICS_SPEC.md`](IOS26_27_OPTICS_SPEC.md). For morph transition physics, see [`LIQUID_MORPH_ENGINE.md`](LIQUID_MORPH_ENGINE.md).
