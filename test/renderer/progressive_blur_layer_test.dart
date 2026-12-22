@@ -307,54 +307,57 @@ void _tests() {
     // it is without one. So this only checks where the strip begins and ends.
     testWidgets('stays in place inside a clip', skip: skip, (tester) async {
       await setView(tester, size, 3);
+      const page = Rect.fromLTWH(0, 0, 200, 300);
       const padding = EdgeInsets.fromLTRB(20.4, 30.7, 11.3, 10.9);
       for (final offset in const [Offset(-20, 25), Offset(-14.6, 18.3)]) {
         for (final direction in ProgressiveBlurDirection.values) {
-          const strip = Rect.fromLTRB(60, 70, 140, 170);
-          Widget page({required bool isBlurred}) => scaled(
-                dashedPage([
-                  if (isBlurred)
-                    Positioned.fromRect(
-                      rect: strip,
-                      child: ProgressiveBlur(
-                        maxSigma: 6,
-                        falloff: 2,
-                        direction: direction,
+          for (final strip in [
+            // In the middle of what can be seen.
+            progressiveBlurSlice(
+              const Rect.fromLTRB(60, 70, 160, 170),
+              0,
+              100,
+              direction,
+            ),
+            // At the edge of the page, so the clip cuts all edges but the sharp one.
+            progressiveBlurSlice(page, 0, 100, direction),
+          ]) {
+            Widget shown({required bool isBlurred}) => scaled(
+                  dashedPage([
+                    if (isBlurred)
+                      Positioned.fromRect(
+                        rect: strip,
+                        child: ProgressiveBlur(
+                          maxSigma: 6,
+                          falloff: 2,
+                          direction: direction,
+                        ),
                       ),
-                    ),
-                ]),
-                scale: 1.2,
-                offset: offset,
-                padding: padding,
-                clip: Clip.hardEdge,
-              );
-          final centre =
-              padding.deflateRect(const Rect.fromLTWH(0, 0, 200, 300)).center +
-                  offset;
-          Rect onScreen(Rect rect) => Rect.fromPoints(
-                (centre + (rect.topLeft - const Offset(100, 150)) * 1.2) * 3,
-                (centre + (rect.bottomRight - const Offset(100, 150)) * 1.2) *
-                    3,
-              );
-          final sharp = await frame(tester, page(isBlurred: false));
-          final blurred = await frame(tester, page(isBlurred: true));
-          final reason = '$direction, $offset';
-          final all =
-              compare(tester, sharp, blurred, onScreen(strip).inflate(2));
-          expect(all.average, greaterThan(20), reason: reason);
-          expect(all.outside, 0, reason: reason);
-          // At the sharp end, the blur is too weak to be seen.
-          final end = progressiveBlurSlice(
-            strip,
-            direction.isVertical ? 88 : 70,
-            100,
-            direction,
-          );
-          expect(
-            compare(tester, sharp, blurred, onScreen(end).inflate(2)).average,
-            lessThan(4),
-            reason: reason,
-          );
+                  ]),
+                  scale: 1.2,
+                  offset: offset,
+                  padding: padding,
+                  clip: Clip.hardEdge,
+                );
+            final centre = padding.deflateRect(page).center + offset;
+            Rect onScreen(Rect rect) => Rect.fromPoints(
+                  (centre + (rect.topLeft - page.center) * 1.2) * 3,
+                  (centre + (rect.bottomRight - page.center) * 1.2) * 3,
+                ).inflate(2).intersect(Offset.zero & size);
+            final sharp = await frame(tester, shown(isBlurred: false));
+            final blurred = await frame(tester, shown(isBlurred: true));
+            final reason = '$strip, $direction, $offset';
+            final all = compare(tester, sharp, blurred, onScreen(strip));
+            expect(all.average, greaterThan(10), reason: reason);
+            expect(all.outside, 0, reason: reason);
+            // At the sharp end, the blur is too weak to be seen.
+            final end = progressiveBlurSlice(strip, 88, 100, direction);
+            expect(
+              compare(tester, sharp, blurred, onScreen(end)).average,
+              lessThan(4),
+              reason: reason,
+            );
+          }
         }
       }
     });

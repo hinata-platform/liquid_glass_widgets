@@ -446,15 +446,16 @@ class _ProgressiveBlurLayer extends ContainerLayer {
     var exact = around.exact;
     if ((scaled, around.visibleAroundFilter)
         case (final scaled?, final clip?)) {
-      // The engine only makes as much of the image as is visible in the end. But it also
-      // cuts the layer of a backdrop filter where the clips around the image would be if it
-      // was not scaled.
+      // The engine only makes as much of the image as is visible in the end, and that can
+      // begin between two pixels. A layer that begins with a part of a pixel would end up
+      // next to its place. The engine also cuts the layer of a backdrop filter where the
+      // clips around the image would be if it was not scaled.
       final toPage = layoutToPx.clone();
       scaled.applyPaintTransform(scaled.child!, toPage);
       if (toPage.determinant() == 0) return null;
       final local = MatrixUtils.inverseTransformRect(toPage, clip);
       visible = visible.intersect(
-        _snapped(MatrixUtils.transformRect(layoutToPx, local)),
+        coveredPixels(MatrixUtils.transformRect(layoutToPx, local)),
       );
     }
     if (findEnclosingBackdropPassRect(_strip) case final rect?) {
